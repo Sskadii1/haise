@@ -1,0 +1,50 @@
+# HAISE V9 Project Memory & Milestone Log
+
+## Current Status Summary
+- **Active Branch:** `feat/haise-p0-p1-mvp` (`main` untouched at `c7e84a2`)
+- **Completed Phases:** **P0** (Upstream & Environment Audit), **P1** (Minimal Working Runtime MVP)
+- **Next Recommended Phase:** **P2** (Dual-Sublead Cross-Provider Debate Loop)
+
+---
+
+## Milestone Record — Phase P0 & Phase P1 (Completed 2026-12-04)
+
+### 1. What Was Implemented
+- **Core Domain & State Machine (`internal/domain`):** 18-state deterministic task lifecycle (`SUBMITTED` -> `VALIDATING` -> `QUEUED` -> [`ANALYZING` -> `DEBATING` -> `PLANNING` ->] `EXECUTING` -> `VERIFYING` -> `REVIEWING` -> [`AWAITING_APPROVAL` ->] `COMPLETED`), trivial fast-path vs complex path, separated `AgentIdentity`, `ProviderConfig`, `AccountBinding`, and `NodeInfo`, Magentic-One `TaskLedger`/`ProgressLedger`, blinded `HypothesisRecord`, `EvidenceRecord`, `ApprovalRecord`, `Checkpoint`, and `Event`.
+- **Durable Control-Plane Store (`internal/store`):** Embedded pure-Go SQLite (`modernc.org/sqlite v1.64.0`) in WAL mode with `foreign_keys=1`, `synchronous=FULL`, `SetMaxOpenConns(1)`, idempotent `SubmitTask`, DAG dependencies with DFS cycle detection, monotonic `meta.lease_counter` fencing (`AcquireTaskLease`, `RenewTaskLease`, `SaveEvidenceFenced`, `TransitionTaskFenced`), blinded commit-reveal hypothesis storage, SHA-256 node authentication tokens, provider quota tracking, ordered event journal, and crash recovery (`RecoverInFlightTasks`).
+- **Policy & MAST Safety Guards (`internal/policy`, `internal/mast`):** Loopback/Tailscale-with-bearer bind validation (`ValidateServerBind`), `client_only` & `ephemeral_colab` daemon bans, anti-account-rotation checks (`ValidateProviderAccounts`), security-lab scope checks, mandatory approval non-bypassability (`EvaluateCompletionGate`), and MAST failure taxonomy guards (`FM-1.1`, `FM-1.3`, `FM-3.1`, `FM-3.2`).
+- **Orthogonal Provider Abstractions (`internal/provider`):** `IntelligenceProvider` (`mock` deterministic file-edit provider + `cli-codex`, `cli-antigravity`, `cli-copilot` CLI adapters/probes) and `ComputeProvider` (`local-compute` with Linux hardware/RAM/RSS/GPU discovery, detached git worktrees, `Setpgid` process-group `SIGTERM`/`SIGKILL` cleanup, and SHA-256 diff artifacts), plus `RunDoctor`.
+- **Control-Plane Scheduler (`internal/controlplane`):** Bounded worker pool (`--workers 2`), lease heartbeat renewals, complex blinded Sublead commit-reveal hook, verification & artifact persistence, Shadow-Mode deterministic supervisor event logging, operator controls (`Approve`, `Reject`, `RequestRework`, `Pause`, `Resume`, `Cancel`), and live `/proc/self/status` + `MemStats` RSS telemetry.
+- **HTTP + Reconnectable SSE API & Mobile UI (`internal/api`, `internal/ui`):** REST endpoints under `/api/v1/*`, constant-time bearer auth, secret redaction, reconnectable SSE (`/api/v1/events` with `Last-Event-ID` replay), and responsive embedded dark-themed dashboard (`360px+` mobile layout).
+- **Unified CLI (`cmd/haise`):** `version`, `doctor`, `serve`, `status`, `project add|list`, `task submit|list|show|diff|evidence|approve|reject|rework|pause|resume|cancel`, and `node list`.
+
+### 2. What Was Reused (and P0 Adoption Decision)
+- **Evaluated & Rejected Direct Runtime Embedding (`NO-GO`):** `gastownhall/gascity` (`7d17f8fc`) was rejected as the embedded control-plane runtime because its core packages live under Go `internal/` (requiring a fork), `go.mod` targets `go 1.27.4` (host has `go1.24.3`), it pulls `k8s.io/client-go` + cloud SDKs + mandates `dolt >= 2.6.0` + `bd >= 1.3.0` + `tmux`, and its architecture prohibits Go-side deterministic judgment (`"Judgment out of Go"`).
+- **Selectively Reused Concepts & Conventions (`GO`):**
+  - Gas City `api-control-plane.md` dual CLI + HTTP/SSE projection model and `internal/worker/builtin/profiles.go` CLI invocation metadata (`codex`, `agy`, `copilot`).
+  - OpenAI Symphony `SPEC.md` (`be10a1b7`) single authoritative state + per-task isolated workspace lifecycle.
+  - Research foundations from `SWE-Debate` (`arXiv:2507.23348`), `BOAD` (`arXiv:2512.23631`), `SWE-Gym` (`PMLR 267`), `MAST` (`arXiv:2503.13657`), `Should We Be Going MAD?` (`PMLR 235`), and `Magentic-One` (`arXiv:2411.04468`).
+  - Excluded `AgentsMesh/AgentsMesh` (verified `HTTP 404`), and isolated `n8n` strictly to external API calls (non-OSI Sustainable Use License 1.0 + proprietary `.ee.` license).
+
+### 3. What Was Tested & Exact Observed Results
+- `go vet ./...`: Passed with 0 issues.
+- `go test -v -race -timeout 60s -count=1 ./...`: **23/23 tests passed** across all 7 testable packages (`internal/domain` 4, `internal/store` 4, `internal/policy` 4, `internal/mast` 3, `internal/provider` 3, `internal/controlplane` 3, `internal/api` 2).
+- `./scripts/verify_p1_e2e.sh` (live daemon + sample Go repo + `mock` + `go test -v ./...`):
+  - Dashboard `GET /`: `HTTP 200`
+  - Complex task reached `AWAITING_APPROVAL` in `10,268 ms` (`go test -v ./...` duration `10,068 ms`)
+  - Evidence SHA-256: `32c971c2cfcfb93da67b4ac02fdfc24f7fdfea53ea98ed73caa8544e3dd0abae`, `exit_code=0`, `verified=true`
+  - `approve` -> `COMPLETED`; SSE `Last-Event-ID: 1` replayed from `id: 2`; `COMPLETED` state persisted across `SIGTERM` shutdown & restart.
+
+### 4. Resource Consumption (Observed on 7.8 GiB `devbox`)
+- Binary size (`bin/haise`): **`17 MB`**
+- Idle `VmRSS`: **`13.47 MB`** (`13,732 KiB` `/proc`, `14,127,104 B` `/api/v1/health`, heap `474,448 B`) — well below `< 150 MB` target.
+- Active `VmRSS`: **`16.83 MB`** (`17,144 KiB` `/proc`, `17,645,568 B` `/api/v1/health`, heap `2,914,216 B`) — well below `< 300 MB` target.
+
+### 5. Classified Blockers & Known Limitations
+- **`CONFIG_BLOCKER` (Absent External CLIs on `devbox`):** `codex`, `agy`, `copilot`, `colab`, `tailscale`, `llama-cli`, `n8n`, `gc`, `bd`, `dolt` are not installed on `devbox`; live execution of those adapters cannot be verified here without installation & authentication.
+- **`UNKNOWN` (Target Physical Nodes):** Exact CPU/GPU on Node A (ThinkBook) and actual RAM on Node C (Desktop) plus Node B/C live `haise doctor` runs remain unverified until deployed on those physical hosts.
+- **Scope Limitations in P1:** `runComplexAnalysisPhase` uses deterministic stub Sublead commits rather than invoking distinct live Sublead A (`codex`) and Sublead B (`agy`) reasoning turns; multi-node remote worker placement, Colab CLI jobs, and local LLM Supervision are planned in P2–P6.
+
+### 6. Remaining Work & Recommended Next Phase
+- **Remaining:** P2 (Dual-Sublead live debate), P3 (Elastic Worker Pool 1–4 + Docker/sandbox runner), P4 (Distributed Tailscale Node B<->Node C execution), P5 (`google-colab-cli` adapter), P6 (`llama.cpp` Supervisor & benchmark harness), P7 (Mobile notifications/PWA), P8 (Maintenance, ARTEX/Shannon, n8n workflows), P9 (Controlled 7-config scientific ablation).
+- **Recommended Next Phase:** **P2 — Dual-Sublead Loop** (connect `IntelligenceProvider` sessions to Sublead A and Sublead B blinded hypotheses, structured cross-critique rounds bounded by `MaxDebateRounds`, and evidence-grounded conflict resolution).

@@ -1,0 +1,476 @@
+package api
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+
+	"github.com/Sskadii1/haise/internal/controlplane"
+	"github.com/Sskadii1/haise/internal/domain"
+	"github.com/Sskadii1/haise/internal/provider"
+	"github.com/Sskadii1/haise/internal/store"
+	"github.com/Sskadii1/haise/internal/ui"
+)
+
+// Server exposes the HAISE HTTP + SSE control-plane API and embedded mobile dashboard.
+type Server struct {
+	engine    *controlplane.Engine
+	authToken string
+	mux       *http.ServeMux
+	secrets   []string
+}
+
+// NewServer initializes routes, auth middleware, and secret redaction.
+func NewServer(engine *controlplane.Engine, authToken string) *Server {
+	s := &Server{
+		engine:    engine,
+		authToken: authToken,
+		mux:       http.NewServeMux(),
+	}
+	for _, envKey := range []string{"GH_TOKEN", "GITHUB_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"} {
+		if v := os.Getenv(envKey); len(v) > 6 {
+			s.secrets = append(s.secrets, v)
+		}
+	}
+	if len(authToken) > 0 {
+		s.secrets = append(s.secrets, authToken)
+	}
+	s.registerRoutes()
+	return s
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) registerRoutes() {
+	s.mux.HandleFunc("GET /api/v1/health", s.withAuth(s.handleHealth))
+	s.mux.HandleFunc("GET /api/v1/doctor", s.withAuth(s.handleDoctor))
+
+	s.mux.HandleFunc("GET /api/v1/projects", s.withAuth(s.handleListProjects))
+	s.mux.HandleFunc("POST /api/v1/projects", s.withAuth(s.handleCreateProject))
+
+	s.mux.HandleFunc("GET /api/v1/tasks", s.withAuth(s.handleListTasks))
+	s.mux.HandleFunc("POST /api/v1/tasks", s.withAuth(s.handleSubmitTask))
+	s.mux.HandleFunc("GET /api/v1/tasks/{id}", s.withAuth(s.handleGetTask))
+	s.mux.HandleFunc("GET /api/v1/tasks/{id}/diff", s.withAuth(s.handleGetTaskDiff))
+	s.mux.HandleFunc("GET /api/v1/tasks/{id}/evidence", s.withAuth(s.handleGetTaskEvidence))
+	s.mux.HandleFunc("GET /api/v1/tasks/{id}/hypotheses", s.withAuth(s.handleGetTaskHypotheses))
+	s.mux.HandleFunc("GET /api/v1/tasks/{id}/ledgers", s.withAuth(s.handleGetTaskLedgers))
+
+	s.mux.HandleFunc("POST /api/v1/tasks/{id}/approve", s.withAuth(s.handleTaskAction("approve")))
+	s.mux.HandleFunc("POST /api/v1/tasks/{id}/reject", s.withAuth(s.handleTaskAction("reject")))
+	s.mux.HandleFunc("POST /api/v1/tasks/{id}/rework", s.withAuth(s.handleTaskAction("rework")))
+	s.mux.HandleFunc("POST /api/v1/tasks/{id}/pause", s.withAuth(s.handleTaskAction("pause")))
+	s.mux.HandleFunc("POST /api/v1/tasks/{id}/resume", s.withAuth(s.handleTaskAction("resume")))
+	s.mux.HandleFunc("POST /api/v1/tasks/{id}/cancel", s.withAuth(s.handleTaskAction("cancel")))
+
+	s.mux.HandleFunc("GET /api/v1/nodes", s.withAuth(s.handleListNodes))
+	s.mux.HandleFunc("POST /api/v1/nodes/register", s.withAuth(s.handleRegisterNode))
+	s.mux.HandleFunc("POST /api/v1/nodes/heartbeat", s.withAuth(s.handleHeartbeatNode))
+
+	s.mux.HandleFunc("GET /api/v1/events", s.withAuth(s.handleEventsSSE))
+
+	// Serve embedded mobile-first web dashboard for root and static assets.
+	s.mux.Handle("/", ui.Handler())
+}
+
+func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.authToken != "" {
+			got := ""
+			authHdr := r.Header.Get("Authorization")
+			if strings.HasPrefix(authHdr, "Bearer ") {
+				got = strings.TrimSpace(strings.TrimPrefix(authHdr, "Bearer "))
+			} else if r.URL.Path == "/api/v1/events" {
+				got = strings.TrimSpace(r.URL.Query().Get("token"))
+			}
+			if subtle.ConstantTimeCompare([]byte(got), []byte(s.authToken)) != 1 {
+				writeErr(w, http.StatusUnauthorized, "unauthorized: valid bearer token required")
+				return
+			}
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) redact(in string) string {
+	out := in
+	for _, sec := range s.secrets {
+		if sec != "" {
+			out = strings.ReplaceAll(out, sec, "[REDACTED]")
+		}
+	}
+	return out
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	hw, _ := s.engine.Compute().DiscoverHardware(r.Context())
+	tasks, _ := s.engine.Store().ListTasks(r.Context(), "", "", 500)
+	counts := make(map[string]int)
+	for _, t := range tasks {
+		counts[string(t.State)]++
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":      "ok",
+		"resources":   controlplane.CaptureResourceSnapshot(),
+		"hardware":    hw,
+		"task_counts": counts,
+	})
+}
+
+func (s *Server) handleDoctor(w http.ResponseWriter, r *http.Request) {
+	report, err := provider.RunDoctor(r.Context(), s.engine.Compute(), s.engine.Providers())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, s.redact(err.Error()))
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
+	list, err := s.engine.Store().ListProjects(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, s.redact(err.Error()))
+		return
+	}
+	if list == nil {
+		list = []domain.Project{}
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
+	var req domain.Project
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return
+	}
+	created, err := s.engine.Store().CreateProject(r.Context(), req)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, store.ErrAlreadyExists) {
+			status = http.StatusConflict
+		}
+		writeErr(w, status, s.redact(err.Error()))
+		return
+	}
+	writeJSON(w, http.StatusCreated, created)
+}
+
+func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit := 200
+	if raw := q.Get("limit"); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			limit = parsed
+		}
+	}
+	tasks, err := s.engine.Store().ListTasks(r.Context(), q.Get("state"), q.Get("project_id"), limit)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, s.redact(err.Error()))
+		return
+	}
+	if tasks == nil {
+		tasks = []domain.Task{}
+	}
+	writeJSON(w, http.StatusOK, tasks)
+}
+
+type submitTaskReq struct {
+	IdempotencyKey  string                 `json:"idempotency_key"`
+	ProjectID       string                 `json:"project_id"`
+	ProjectName     string                 `json:"project_name"`
+	Title           string                 `json:"title"`
+	Description     string                 `json:"description"`
+	Complexity      domain.ComplexityClass `json:"complexity"`
+	ProviderID      string                 `json:"provider_id"`
+	Priority        int                    `json:"priority"`
+	VerifyCommand   string                 `json:"verify_command"`
+	RequireApproval bool                   `json:"require_approval"`
+	SpecPayload     string                 `json:"spec_payload"`
+	ToolCategory    string                 `json:"tool_category"`
+	MaxRetries      *int                   `json:"max_retries"`
+	MaxReworkCycles *int                   `json:"max_rework_cycles"`
+	MaxDebateRounds *int                   `json:"max_debate_rounds"`
+	BudgetSeconds   *int                   `json:"budget_seconds"`
+	DependsOn       []string               `json:"depends_on"`
+}
+
+func (s *Server) handleSubmitTask(w http.ResponseWriter, r *http.Request) {
+	var req submitTaskReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return
+	}
+	projID := req.ProjectID
+	if projID == "" && req.ProjectName != "" {
+		p, err := s.engine.Store().GetProjectByName(r.Context(), req.ProjectName)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, "project not found: "+req.ProjectName)
+			return
+		}
+		projID = p.ID
+	}
+
+	maxRetries := 2
+	if req.MaxRetries != nil {
+		maxRetries = *req.MaxRetries
+	}
+	maxRework := 2
+	if req.MaxReworkCycles != nil {
+		maxRework = *req.MaxReworkCycles
+	}
+	maxDebate := 2
+	if req.MaxDebateRounds != nil {
+		maxDebate = *req.MaxDebateRounds
+	}
+	budget := 300
+	if req.BudgetSeconds != nil {
+		budget = *req.BudgetSeconds
+	}
+
+	task, existed, err := s.engine.Store().SubmitTask(r.Context(), domain.Task{
+		IdempotencyKey:  req.IdempotencyKey,
+		ProjectID:       projID,
+		Title:           req.Title,
+		Description:     req.Description,
+		Complexity:      req.Complexity,
+		ProviderID:      req.ProviderID,
+		Priority:        req.Priority,
+		VerifyCommand:   req.VerifyCommand,
+		RequireApproval: req.RequireApproval,
+		SpecPayload:     req.SpecPayload,
+		ToolCategory:    req.ToolCategory,
+		MaxRetries:      maxRetries,
+		MaxReworkCycles: maxRework,
+		MaxDebateRounds: maxDebate,
+		BudgetSeconds:   budget,
+	}, req.DependsOn)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, store.ErrNotFound) {
+			status = http.StatusNotFound
+		} else if errors.Is(err, store.ErrDependencyCycle) {
+			status = http.StatusConflict
+		}
+		writeErr(w, status, s.redact(err.Error()))
+		return
+	}
+	s.engine.Wake()
+	statusCode := http.StatusCreated
+	if existed {
+		statusCode = http.StatusOK
+	}
+	writeJSON(w, statusCode, task)
+}
+
+func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	task, err := s.engine.Store().GetTask(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "task not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, s.redact(err.Error()))
+		return
+	}
+	approvals, _ := s.engine.Store().ListApprovals(r.Context(), id)
+	deps, _ := s.engine.Store().GetDependencies(r.Context(), id)
+	if approvals == nil {
+		approvals = []domain.ApprovalRecord{}
+	}
+	if deps == nil {
+		deps = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"task":         task,
+		"approvals":    approvals,
+		"dependencies": deps,
+	})
+}
+
+func (s *Server) handleGetTaskDiff(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	diffText, err := s.engine.GetTaskDiff(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "task not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, s.redact(err.Error()))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"task_id": id,
+		"diff":    diffText,
+	})
+}
+
+func (s *Server) handleGetTaskEvidence(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	ev, err := s.engine.Store().ListEvidence(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, s.redact(err.Error()))
+		return
+	}
+	if ev == nil {
+		ev = []domain.EvidenceRecord{}
+	}
+	writeJSON(w, http.StatusOK, ev)
+}
+
+func (s *Server) handleGetTaskHypotheses(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	hyps, err := s.engine.Store().ListHypotheses(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, s.redact(err.Error()))
+		return
+	}
+	if hyps == nil {
+		hyps = []domain.HypothesisRecord{}
+	}
+	writeJSON(w, http.StatusOK, hyps)
+}
+
+func (s *Server) handleGetTaskLedgers(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	tl, pl, err := s.engine.Store().GetLedgers(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "ledgers not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, s.redact(err.Error()))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"task_ledger":     tl,
+		"progress_ledger": pl,
+	})
+}
+
+type actionReq struct {
+	Actor  string `json:"actor"`
+	Reason string `json:"reason"`
+}
+
+func (s *Server) handleTaskAction(action string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		var req actionReq
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Actor == "" {
+			req.Actor = "operator"
+		}
+
+		var updated domain.Task
+		var err error
+		switch action {
+		case "approve":
+			updated, err = s.engine.ApproveTask(r.Context(), id, req.Actor, req.Reason)
+		case "reject":
+			updated, err = s.engine.RejectTask(r.Context(), id, req.Actor, req.Reason)
+		case "rework":
+			updated, err = s.engine.RequestRework(r.Context(), id, req.Actor, req.Reason)
+		case "pause":
+			updated, err = s.engine.PauseTask(r.Context(), id, req.Actor, req.Reason)
+		case "resume":
+			updated, err = s.engine.ResumeTask(r.Context(), id, req.Actor)
+		case "cancel":
+			updated, err = s.engine.CancelTask(r.Context(), id, req.Actor, req.Reason)
+		default:
+			writeErr(w, http.StatusBadRequest, "unsupported action")
+			return
+		}
+		if err != nil {
+			status := http.StatusConflict
+			if errors.Is(err, store.ErrNotFound) {
+				status = http.StatusNotFound
+			}
+			writeErr(w, status, s.redact(err.Error()))
+			return
+		}
+		writeJSON(w, http.StatusOK, updated)
+	}
+}
+
+func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
+	nodes, err := s.engine.Store().ListNodes(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, s.redact(err.Error()))
+		return
+	}
+	if nodes == nil {
+		nodes = []domain.NodeInfo{}
+	}
+	writeJSON(w, http.StatusOK, nodes)
+}
+
+type registerNodeReq struct {
+	Name         string            `json:"name"`
+	Role         domain.NodeRole   `json:"role"`
+	Capabilities map[string]string `json:"capabilities"`
+	Token        string            `json:"token"`
+}
+
+func (s *Server) handleRegisterNode(w http.ResponseWriter, r *http.Request) {
+	var req registerNodeReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	node, err := s.engine.Store().RegisterNode(r.Context(), domain.NodeInfo{
+		Name:         req.Name,
+		Role:         req.Role,
+		Capabilities: req.Capabilities,
+		Status:       "online",
+	}, req.Token)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, s.redact(err.Error()))
+		return
+	}
+	writeJSON(w, http.StatusCreated, node)
+}
+
+type heartbeatReq struct {
+	NodeID       string            `json:"node_id"`
+	Token        string            `json:"token"`
+	Status       string            `json:"status"`
+	Capabilities map[string]string `json:"capabilities"`
+}
+
+func (s *Server) handleHeartbeatNode(w http.ResponseWriter, r *http.Request) {
+	var req heartbeatReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	node, err := s.engine.Store().HeartbeatNode(r.Context(), req.NodeID, req.Token, req.Status, req.Capabilities)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, store.ErrInvalidAuth) {
+			status = http.StatusUnauthorized
+		} else if errors.Is(err, store.ErrNotFound) {
+			status = http.StatusNotFound
+		}
+		writeErr(w, status, s.redact(err.Error()))
+		return
+	}
+	writeJSON(w, http.StatusOK, node)
+}

@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HAISE Control Plane</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo-dot"></span>
+      <div>
+        <h1>HAISE V9</h1>
+        <p class="subtitle">Hybrid Adaptive Intelligence &amp; Software Engineering</p>
+      </div>
+    </div>
+    <div class="status-pills">
+      <span id="sseBadge" class="pill pill-warn">SSE: Connecting</span>
+      <span id="rssBadge" class="pill pill-neutral">RSS: -- MB</span>
+      <span id="ramBadge" class="pill pill-neutral">Host RAM: --</span>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="controls-bar card">
+      <div class="field-group">
+        <label for="projectFilter">Project</label>
+        <select id="projectFilter">
+          <option value="">All Projects</option>
+        </select>
+      </div>
+      <div class="field-group">
+        <label for="stateFilter">State Filter</label>
+        <select id="stateFilter">
+          <option value="">All States</option>
+          <option value="AWAITING_APPROVAL">Awaiting Approval</option>
+          <option value="ACTIVE">Active / In-Flight</option>
+          <option value="COMPLETED">Completed</option>
+          <option value="FAILED_ESC">Failed / Escalated</option>
+        </select>
+      </div>
+      <div class="action-group">
+        <button id="btnOpenProjectModal" class="btn btn-secondary">+ Register Project</button>
+        <button id="btnOpenTaskModal" class="btn btn-primary">+ New Task</button>
+      </div>
+    </section>
+
+    <section class="workspace-grid">
+      <div class="card task-list-card">
+        <div class="card-header">
+          <h2>Tasks</h2>
+          <span id="taskCount" class="count-badge">0</span>
+        </div>
+        <div id="taskList" class="task-list">
+          <div class="empty-state">Loading tasks...</div>
+        </div>
+      </div>
+
+      <div class="card inspector-card">
+        <div id="inspectorEmpty" class="empty-state">
+          Select a task to inspect ledgers, Sublead hypotheses, git diff, verification evidence, and approval controls.
+        </div>
+        <div id="inspectorBody" class="hidden">
+          <div class="inspector-header">
+            <div>
+              <span id="inspState" class="state-badge">QUEUED</span>
+              <h2 id="inspTitle">Task Title</h2>
+              <p id="inspMeta" class="muted"></p>
+            </div>
+            <div id="inspActions" class="inspector-actions"></div>
+          </div>
+
+          <div class="tabs">
+            <button class="tab active" data-tab="overview">Overview &amp; Ledgers</button>
+            <button class="tab" data-tab="hypotheses">Subleads</button>
+            <button class="tab" data-tab="diff">Git Diff</button>
+            <button class="tab" data-tab="evidence">Evidence</button>
+          </div>
+
+          <div id="tab-overview" class="tab-panel active"></div>
+          <div id="tab-hypotheses" class="tab-panel"></div>
+          <div id="tab-diff" class="tab-panel"></div>
+          <div id="tab-evidence" class="tab-panel"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card nodes-card">
+      <div class="card-header">
+        <h2>Registered Nodes &amp; Live Event Stream</h2>
+      </div>
+      <div id="nodeList" class="node-grid"></div>
+      <div id="eventFeed" class="event-feed"></div>
+    </section>
+  </main>
+
+  <!-- Register Project Modal -->
+  <div id="projectModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Register Project</h3>
+        <button class="btn-icon" data-close="projectModal">&times;</button>
+      </div>
+      <form id="projectForm">
+        <label>Project Name <input name="name" required placeholder="e.g. haise-demo" /></label>
+        <label>Repository Path <input name="repo_path" required placeholder="/path/to/git/repo" /></label>
+        <label>Default Branch <input name="default_branch" value="main" /></label>
+        <label>Default Verify Command <input name="verify_command" placeholder="go test -v ./..." /></label>
+        <label class="checkbox-row"><input type="checkbox" name="require_approval" checked /> Require human approval gate</label>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-secondary" data-close="projectModal">Cancel</button>
+          <button type="submit" class="btn btn-primary">Register</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Submit Task Modal -->
+  <div id="taskModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Submit Task</h3>
+        <button class="btn-icon" data-close="taskModal">&times;</button>
+      </div>
+      <form id="taskForm">
+        <label>Project
+          <select id="taskProjectSelect" name="project_id" required></select>
+        </label>
+        <label>Title <input name="title" required placeholder="Short engineering objective" /></label>
+        <label>Description <textarea name="description" rows="3" placeholder="Detailed scope, acceptance criteria..."></textarea></label>
+        <div class="row-2">
+          <label>Complexity
+            <select name="complexity">
+              <option value="trivial">trivial (fast-path)</option>
+              <option value="complex">complex (Dual-Sublead)</option>
+            </select>
+          </label>
+          <label>Provider
+            <select name="provider_id">
+              <option value="mock">mock (deterministic)</option>
+              <option value="cli-codex">cli-codex</option>
+              <option value="cli-antigravity">cli-antigravity</option>
+              <option value="cli-copilot">cli-copilot</option>
+            </select>
+          </label>
+        </div>
+        <label>Verify Command (optional override) <input name="verify_command" placeholder="go test ./..." /></label>
+        <label class="checkbox-row"><input type="checkbox" name="require_approval" checked /> Require human approval gate</label>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-secondary" data-close="taskModal">Cancel</button>
+          <button type="submit" class="btn btn-primary">Submit Task</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

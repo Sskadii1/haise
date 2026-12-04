@@ -1,0 +1,863 @@
+package controlplane
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Sskadii1/haise/internal/domain"
+	"github.com/Sskadii1/haise/internal/mast"
+	"github.com/Sskadii1/haise/internal/policy"
+	"github.com/Sskadii1/haise/internal/provider"
+	"github.com/Sskadii1/haise/internal/store"
+)
+
+// Config configures the deterministic HAISE control plane engine.
+type Config struct {
+	DataDir        string
+	NodeID         string
+	NodeName       string
+	NodeRole       domain.NodeRole
+	MaxWorkers     int
+	LeaseTTL       time.Duration
+	PollInterval   time.Duration
+	DefaultQuota   int // max runs per provider/account per day window (0 = unlimited)
+}
+
+// Engine is the single authoritative scheduler and lifecycle coordinator for HAISE.
+type Engine struct {
+	cfg       Config
+	store     *store.SQLiteStore
+	compute   provider.ComputeProvider
+	providers map[string]provider.IntelligenceProvider
+	localNode domain.NodeInfo
+
+	sem    chan struct{}
+	wakeCh chan struct{}
+
+	mu            sync.Mutex
+	activeCancels map[string]context.CancelFunc
+	wg            sync.WaitGroup
+}
+
+// NewEngine constructs a deterministic control-plane Engine backed by store and providers.
+func NewEngine(cfg Config, st *store.SQLiteStore, compute provider.ComputeProvider, provs []provider.IntelligenceProvider) (*Engine, error) {
+	if st == nil || compute == nil {
+		return nil, errors.New("store and compute provider are required")
+	}
+	if cfg.MaxWorkers <= 0 {
+		cfg.MaxWorkers = 2
+	}
+	if cfg.LeaseTTL <= 0 {
+		cfg.LeaseTTL = 30 * time.Second
+	}
+	if cfg.PollInterval <= 0 {
+		cfg.PollInterval = 250 * time.Millisecond
+	}
+	if cfg.NodeID == "" {
+		cfg.NodeID = "node-local"
+	}
+	if cfg.NodeName == "" {
+		host, _ := os.Hostname()
+		if host == "" {
+			host = "local"
+		}
+		cfg.NodeName = host
+	}
+	if cfg.NodeRole == "" {
+		cfg.NodeRole = domain.NodeRoleControlPlane
+	}
+
+	provMap := make(map[string]provider.IntelligenceProvider)
+	for _, p := range provs {
+		provMap[p.ID()] = p
+	}
+
+	e := &Engine{
+		cfg:           cfg,
+		store:         st,
+		compute:       compute,
+		providers:     provMap,
+		sem:           make(chan struct{}, cfg.MaxWorkers),
+		wakeCh:        make(chan struct{}, 16),
+		activeCancels: make(map[string]context.CancelFunc),
+		localNode: domain.NodeInfo{
+			ID:   cfg.NodeID,
+			Name: cfg.NodeName,
+			Role: cfg.NodeRole,
+		},
+	}
+
+	_ = os.MkdirAll(filepath.Join(cfg.DataDir, "artifacts"), 0o755)
+	return e, nil
+}
+
+// Start registers the local node, recovers any interrupted in-flight tasks from previous runs,
+// and starts the bounded scheduling loop until ctx is cancelled.
+func (e *Engine) Start(ctx context.Context) error {
+	hw, _ := e.compute.DiscoverHardware(ctx)
+	caps := map[string]string{
+		"os":        "linux",
+		"providers": strings.Join(e.ProviderIDs(), ","),
+	}
+	if hw != nil {
+		caps["cpu_cores"] = fmt.Sprintf("%d", hw.CPUCores)
+		caps["ram_mb"] = fmt.Sprintf("%d", hw.TotalRAMBytes/(1024*1024))
+		if hw.GPUName != "" {
+			caps["gpu"] = hw.GPUName
+		}
+	}
+	regNode, err := e.store.RegisterNode(ctx, domain.NodeInfo{
+		ID:           e.cfg.NodeID,
+		Name:         e.cfg.NodeName,
+		Role:         e.cfg.NodeRole,
+		Capabilities: caps,
+		Status:       "online",
+	}, "local-control-plane-token")
+	if err == nil {
+		e.localNode = regNode
+	}
+
+	if _, err := e.store.RecoverInFlightTasks(ctx, e.cfg.NodeID); err != nil {
+		return fmt.Errorf("recover in-flight tasks: %w", err)
+	}
+
+	e.wg.Add(1)
+	go e.loop(ctx)
+	return nil
+}
+
+// Stop waits for all running worker goroutines to exit after ctx cancellation.
+func (e *Engine) Stop() {
+	e.wg.Wait()
+}
+
+// Wake signals the scheduler to check submitted/ready tasks immediately.
+func (e *Engine) Wake() {
+	select {
+	case e.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (e *Engine) ProviderIDs() []string {
+	ids := make([]string, 0, len(e.providers))
+	for id := range e.providers {
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+func (e *Engine) Providers() []provider.IntelligenceProvider {
+	out := make([]provider.IntelligenceProvider, 0, len(e.providers))
+	for _, p := range e.providers {
+		out = append(out, p)
+	}
+	return out
+}
+
+func (e *Engine) Store() *store.SQLiteStore {
+	return e.store
+}
+
+func (e *Engine) Compute() provider.ComputeProvider {
+	return e.compute
+}
+
+func (e *Engine) loop(ctx context.Context) {
+	defer e.wg.Done()
+	ticker := time.NewTicker(e.cfg.PollInterval)
+	defer ticker.Stop()
+
+	e.tick(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-e.wakeCh:
+			e.tick(ctx)
+		case <-ticker.C:
+			e.tick(ctx)
+		}
+	}
+}
+
+func (e *Engine) tick(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	e.validateSubmitted(ctx)
+	e.dispatchReady(ctx)
+}
+
+func (e *Engine) validateSubmitted(ctx context.Context) {
+	tasks, err := e.store.ListTasks(ctx, string(domain.StateSubmitted), "", 20)
+	if err != nil {
+		return
+	}
+	for _, task := range tasks {
+		if ctx.Err() != nil {
+			return
+		}
+		_, err := e.store.TransitionTaskUnfenced(ctx, task.ID, domain.StateValidating, "control_plane", "begin validation", nil)
+		if err != nil {
+			continue
+		}
+		proj, err := e.store.GetProject(ctx, task.ProjectID)
+		if err != nil {
+			_, _ = e.store.TransitionTaskUnfenced(ctx, task.ID, domain.StateFailed, "control_plane", "project missing", func(t *domain.Task) {
+				t.ErrorMessage = err.Error()
+			})
+			continue
+		}
+
+		assess := mast.ValidateSpecification(proj, task)
+		if assess.Halted {
+			_, _ = e.store.TransitionTaskUnfenced(ctx, task.ID, domain.StateFailed, "mast", assess.Message, func(t *domain.Task) {
+				t.MASTFailureCode = string(assess.Code)
+				t.ErrorMessage = assess.Message
+			})
+			continue
+		}
+
+		baseline, err := provider.ResolveBaselineCommit(ctx, proj.RepoPath)
+		if err != nil {
+			_, _ = e.store.TransitionTaskUnfenced(ctx, task.ID, domain.StateFailed, "control_plane", "baseline resolution failed", func(t *domain.Task) {
+				t.MASTFailureCode = string(mast.CodeSpecViolation)
+				t.ErrorMessage = err.Error()
+			})
+			continue
+		}
+
+		if _, ok := e.providers[task.ProviderID]; !ok {
+			_, _ = e.store.TransitionTaskUnfenced(ctx, task.ID, domain.StateFailed, "control_plane", "unknown provider", func(t *domain.Task) {
+				t.ErrorMessage = fmt.Sprintf("unknown provider %q", task.ProviderID)
+			})
+			continue
+		}
+
+		_, _ = e.store.TransitionTaskUnfenced(ctx, task.ID, domain.StateQueued, "control_plane", "validated and queued", func(t *domain.Task) {
+			t.BaselineCommit = baseline
+		})
+		tl, pl, lErr := e.store.GetLedgers(ctx, task.ID)
+		if lErr == nil {
+			tl.BaselineSHA = baseline
+			tl.KnownFacts = append(tl.KnownFacts, "Baseline commit: "+baseline)
+			pl.CurrentStep = string(domain.StateQueued)
+			pl.NextAction = "await_worker_lease"
+			_ = e.store.UpsertLedgers(ctx, tl, pl)
+		}
+	}
+}
+
+func (e *Engine) dispatchReady(ctx context.Context) {
+	avail := cap(e.sem) - len(e.sem)
+	if avail <= 0 {
+		return
+	}
+	ready, err := e.store.ListReadyTasks(ctx, avail)
+	if err != nil {
+		return
+	}
+	for _, task := range ready {
+		select {
+		case e.sem <- struct{}{}:
+		default:
+			return
+		}
+
+		nextState := domain.StateExecuting
+		if task.Complexity == domain.ComplexityComplex {
+			nextState = domain.StateAnalyzing
+		}
+		ownerID := fmt.Sprintf("%s:%s", e.cfg.NodeID, task.ID)
+		leased, err := e.store.AcquireTaskLease(ctx, task.ID, ownerID, e.cfg.LeaseTTL, nextState)
+		if err != nil {
+			<-e.sem
+			continue
+		}
+
+		if e.cfg.DefaultQuota > 0 {
+			window := time.Now().UTC().Format("2006-01-02")
+			if qErr := e.store.CheckAndReserveQuota(ctx, leased.ProviderID, "default", window, 1, e.cfg.DefaultQuota); qErr != nil {
+				_, _ = e.store.TransitionTaskFenced(ctx, leased.ID, leased.LeaseToken, domain.StateEscalated, "quota", func(t *domain.Task) {
+					t.ErrorMessage = qErr.Error()
+				})
+				<-e.sem
+				continue
+			}
+		}
+
+		taskCtx, cancel := context.WithCancel(ctx)
+		e.mu.Lock()
+		e.activeCancels[leased.ID] = cancel
+		e.mu.Unlock()
+
+		e.wg.Add(1)
+		go func(t domain.Task) {
+			defer func() {
+				cancel()
+				e.mu.Lock()
+				delete(e.activeCancels, t.ID)
+				e.mu.Unlock()
+				<-e.sem
+				e.wg.Done()
+				e.Wake()
+			}()
+			e.runWorkerTask(taskCtx, t)
+		}(leased)
+	}
+}
+
+func (e *Engine) runWorkerTask(ctx context.Context, task domain.Task) {
+	proj, err := e.store.GetProject(ctx, task.ProjectID)
+	if err != nil {
+		_, _ = e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateFailed, "worker", func(t *domain.Task) {
+			t.ErrorMessage = err.Error()
+		})
+		return
+	}
+
+	if err := policy.AuthorizeTaskExecution(proj, task, e.localNode); err != nil {
+		_, _ = e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateFailed, "policy", func(t *domain.Task) {
+			t.ErrorMessage = err.Error()
+		})
+		return
+	}
+
+	// Renew lease periodically while active.
+	hbStop := make(chan struct{})
+	defer close(hbStop)
+	go func() {
+		interval := e.cfg.LeaseTTL / 3
+		if interval < 100*time.Millisecond {
+			interval = 100 * time.Millisecond
+		}
+		tk := time.NewTicker(interval)
+		defer tk.Stop()
+		for {
+			select {
+			case <-hbStop:
+				return
+			case <-ctx.Done():
+				return
+			case <-tk.C:
+				if err := e.store.RenewTaskLease(ctx, task.ID, task.LeaseToken, e.cfg.LeaseTTL); errors.Is(err, store.ErrStaleLease) {
+					return
+				}
+			}
+		}
+	}()
+
+	tl, pl, err := e.store.GetLedgers(ctx, task.ID)
+	if err != nil {
+		tl = domain.TaskLedger{TaskID: task.ID, BaselineSHA: task.BaselineCommit}
+		pl = domain.ProgressLedger{TaskID: task.ID}
+	}
+
+	if task.State == domain.StateAnalyzing {
+		task, err = e.runComplexAnalysisPhase(ctx, proj, task, &tl, &pl)
+		if err != nil {
+			if ctx.Err() == nil && !errors.Is(err, store.ErrStaleLease) {
+				e.handleExecutionFailure(ctx, task, &tl, &pl, "complex_analysis", err.Error(), "")
+			}
+			return
+		}
+	}
+
+	ws, err := e.compute.CreateWorkspace(ctx, provider.WorkspaceSpec{
+		TaskID:      task.ID,
+		LeaseToken:  task.LeaseToken,
+		RepoPath:    proj.RepoPath,
+		BaselineSHA: task.BaselineCommit,
+	})
+	if err != nil {
+		e.handleExecutionFailure(ctx, task, &tl, &pl, "create_workspace", err.Error(), "")
+		return
+	}
+
+	_, _ = e.store.SaveCheckpoint(ctx, domain.Checkpoint{
+		TaskID:      task.ID,
+		State:       task.State,
+		Step:        "workspace_ready",
+		BaselineSHA: task.BaselineCommit,
+		Workspace:   ws.Path,
+	})
+
+	prov := e.providers[task.ProviderID]
+	turnCtx, turnCancel := context.WithTimeout(ctx, time.Duration(task.BudgetSeconds)*time.Second)
+	defer turnCancel()
+
+	turnOut, err := prov.ExecuteTurn(turnCtx, provider.TurnInput{
+		TaskID:         task.ID,
+		AgentRole:      string(domain.RoleWorker1),
+		Title:          task.Title,
+		Description:    task.Description,
+		SpecPayload:    task.SpecPayload,
+		WorkspacePath:  ws.Path,
+		BaselineSHA:    task.BaselineCommit,
+		ReworkFeedback: tl.ReworkFeedback,
+		Round:          task.ReworkCount + task.RetryCount + 1,
+	})
+	if ctx.Err() != nil {
+		_ = e.compute.CleanupWorkspace(context.Background(), ws)
+		return
+	}
+	if err != nil {
+		e.handleExecutionFailure(ctx, task, &tl, &pl, "execute_turn", err.Error(), "")
+		_ = e.compute.CleanupWorkspace(context.Background(), ws)
+		return
+	}
+
+	task, err = e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateVerifying, "worker", func(t *domain.Task) {
+		t.WorkspacePath = ws.Path
+	})
+	if err != nil {
+		_ = e.compute.CleanupWorkspace(context.Background(), ws)
+		return
+	}
+
+	diffText, headSHA, diffHash, err := e.compute.DiffWorkspace(ctx, ws)
+	if err != nil {
+		e.handleExecutionFailure(ctx, task, &tl, &pl, "diff_workspace", err.Error(), "")
+		_ = e.compute.CleanupWorkspace(context.Background(), ws)
+		return
+	}
+	_ = e.savePatchArtifact(task.ID, task.LeaseToken, diffText)
+
+	verifyCmd := strings.TrimSpace(task.VerifyCommand)
+	if verifyCmd == "" {
+		verifyCmd = strings.TrimSpace(proj.VerifyCommand)
+	}
+
+	var ev domain.EvidenceRecord
+	if verifyCmd != "" {
+		res, runErr := e.compute.RunCommand(ctx, provider.ExecSpec{
+			WorkDir: ws.Path,
+			Command: verifyCmd,
+			Timeout: time.Duration(task.BudgetSeconds) * time.Second,
+		})
+		if ctx.Err() != nil {
+			_ = e.compute.CleanupWorkspace(context.Background(), ws)
+			return
+		}
+		if runErr != nil {
+			e.handleExecutionFailure(ctx, task, &tl, &pl, "verify", runErr.Error(), diffHash)
+			_ = e.compute.CleanupWorkspace(context.Background(), ws)
+			return
+		}
+		ev = domain.EvidenceRecord{
+			TaskID:        task.ID,
+			Step:          "verify",
+			CommitSHA:     headSHA,
+			ArtifactHash:  diffHash,
+			Command:       verifyCmd,
+			ExitCode:      res.ExitCode,
+			StdoutExcerpt: res.Stdout,
+			StderrExcerpt: res.Stderr,
+			DurationMs:    res.DurationMs,
+			Verified:      res.ExitCode == 0 && !res.TimedOut,
+		}
+	} else {
+		ev = domain.EvidenceRecord{
+			TaskID:        task.ID,
+			Step:          "verify",
+			CommitSHA:     headSHA,
+			ArtifactHash:  diffHash,
+			Command:       "(none)",
+			ExitCode:      0,
+			StdoutExcerpt: turnOut.Summary,
+			DurationMs:    turnOut.DurationMs,
+			Verified:      true,
+		}
+	}
+
+	if _, err := e.store.SaveEvidenceFenced(ctx, task.LeaseToken, ev); err != nil {
+		return
+	}
+
+	mastCheck := mast.CheckCompletionEvidence(verifyCmd, []domain.EvidenceRecord{ev}, turnOut.ClaimedComplete)
+	if mastCheck.Code != mast.CodeNone {
+		sig := mast.ComputeAttemptSignature(verifyCmd, ev.ExitCode, ev.StderrExcerpt, diffHash)
+		loopCheck := mast.RecordAndCheckLoop(&pl, task, sig, 2)
+		_ = e.store.UpsertLedgers(ctx, tl, pl)
+		if loopCheck.Halted {
+			_, _ = e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateEscalated, "mast", func(t *domain.Task) {
+				t.MASTFailureCode = string(loopCheck.Code)
+				t.ErrorMessage = loopCheck.Message
+			})
+			_ = e.compute.CleanupWorkspace(context.Background(), ws)
+			return
+		}
+		if task.RetryCount < task.MaxRetries {
+			retrying, rErr := e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateRetrying, "worker", func(t *domain.Task) {
+				t.RetryCount++
+				t.MASTFailureCode = string(mastCheck.Code)
+				t.ErrorMessage = mastCheck.Message
+			})
+			if rErr == nil {
+				_, _ = e.store.TransitionTaskFenced(ctx, retrying.ID, retrying.LeaseToken, domain.StateQueued, "worker", nil)
+			}
+			_ = e.compute.CleanupWorkspace(context.Background(), ws)
+			return
+		}
+		_, _ = e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateFailed, "mast", func(t *domain.Task) {
+			t.MASTFailureCode = string(mastCheck.Code)
+			t.ErrorMessage = mastCheck.Message
+		})
+		_ = e.compute.CleanupWorkspace(context.Background(), ws)
+		return
+	}
+
+	task, err = e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateReviewing, "worker", nil)
+	if err != nil {
+		return
+	}
+
+	// Shadow-mode supervisor record (deterministic baseline in P1).
+	shadowRec := "approve"
+	snap := CaptureResourceSnapshot()
+	shadowPayload, _ := json.Marshal(map[string]any{
+		"mode":           "shadow_deterministic",
+		"recommendation": shadowRec,
+		"artifact_hash":  diffHash,
+		"rss_mb":         snap.ProcessRSSMB,
+	})
+	_, _ = e.store.AppendEvent(ctx, domain.Event{
+		TaskID:      task.ID,
+		ProjectID:   task.ProjectID,
+		Type:        "supervisor.shadow_evaluated",
+		Actor:       string(domain.RoleSupervisor),
+		PayloadJSON: string(shadowPayload),
+	})
+
+	evidenceList, _ := e.store.ListEvidence(ctx, task.ID)
+	gate, gateErr := policy.EvaluateCompletionGate(proj, task, evidenceList, shadowRec)
+	if gateErr != nil {
+		_, _ = e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateFailed, "policy", func(t *domain.Task) {
+			t.ErrorMessage = gateErr.Error()
+		})
+		_ = e.compute.CleanupWorkspace(context.Background(), ws)
+		return
+	}
+
+	if gate.RequireApproval {
+		_, _ = e.store.CreateApproval(ctx, domain.ApprovalRecord{
+			TaskID:      task.ID,
+			GateType:    "human_signoff",
+			Status:      domain.ApprovalPending,
+			RequestedBy: "policy_engine",
+			Reason:      gate.Reason,
+		})
+		pl.CurrentStep = string(domain.StateAwaitingApproval)
+		pl.NextAction = "await_human_approval"
+		_ = e.store.UpsertLedgers(ctx, tl, pl)
+		_, _ = e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateAwaitingApproval, "policy", nil)
+		return
+	}
+
+	pl.CurrentStep = string(domain.StateCompleted)
+	pl.NextAction = "none"
+	_ = e.store.UpsertLedgers(ctx, tl, pl)
+	_, _ = e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateCompleted, "control_plane", nil)
+	_ = e.compute.CleanupWorkspace(context.Background(), ws)
+}
+
+func (e *Engine) runComplexAnalysisPhase(ctx context.Context, proj domain.Project, task domain.Task, tl *domain.TaskLedger, pl *domain.ProgressLedger) (domain.Task, error) {
+	// Blinded independent commits for Sublead A and Sublead B (foundational commit-reveal gate).
+	round := task.ReworkCount + task.RetryCount + 1
+	hypA, _ := json.Marshal(map[string]any{
+		"role":     "sublead_a",
+		"approach": "architecture_decomposition",
+		"target":   proj.Name,
+		"baseline": task.BaselineCommit,
+		"round":    round,
+	})
+	hypB, _ := json.Marshal(map[string]any{
+		"role":     "sublead_b",
+		"approach": "adversarial_regression_check",
+		"target":   proj.Name,
+		"baseline": task.BaselineCommit,
+		"round":    round,
+	})
+	if _, err := e.store.CommitHypothesis(ctx, domain.HypothesisRecord{
+		TaskID:      task.ID,
+		AgentRole:   domain.RoleSubleadA,
+		Round:       round,
+		PayloadJSON: string(hypA),
+	}); err != nil {
+		return task, err
+	}
+	if _, err := e.store.CommitHypothesis(ctx, domain.HypothesisRecord{
+		TaskID:      task.ID,
+		AgentRole:   domain.RoleSubleadB,
+		Round:       round,
+		PayloadJSON: string(hypB),
+	}); err != nil {
+		return task, err
+	}
+	if _, err := e.store.RevealHypothesesIfBothCommitted(ctx, task.ID, round); err != nil {
+		return task, err
+	}
+
+	var err error
+	task, err = e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateDebating, "subleads", nil)
+	if err != nil {
+		return task, err
+	}
+	task, err = e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StatePlanning, "subleads", nil)
+	if err != nil {
+		return task, err
+	}
+
+	tl.PlanSteps = append(tl.PlanSteps, "Isolated worktree execution", "Deterministic verification", "Policy and review gate")
+	pl.CurrentStep = string(domain.StatePlanning)
+	pl.NextAction = "execute_worker"
+	_ = e.store.UpsertLedgers(ctx, *tl, *pl)
+	_, _ = e.store.SaveCheckpoint(ctx, domain.Checkpoint{
+		TaskID:      task.ID,
+		State:       domain.StatePlanning,
+		Step:        "execution_plan_ready",
+		BaselineSHA: task.BaselineCommit,
+	})
+
+	task, err = e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateExecuting, "control_plane", nil)
+	return task, err
+}
+
+func (e *Engine) handleExecutionFailure(ctx context.Context, task domain.Task, tl *domain.TaskLedger, pl *domain.ProgressLedger, step, errMsg, diffHash string) {
+	sig := mast.ComputeAttemptSignature(step, 1, errMsg, diffHash)
+	loopCheck := mast.RecordAndCheckLoop(pl, task, sig, 2)
+	_ = e.store.UpsertLedgers(ctx, *tl, *pl)
+	if loopCheck.Halted {
+		_, _ = e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateEscalated, "mast", func(t *domain.Task) {
+			t.MASTFailureCode = string(loopCheck.Code)
+			t.ErrorMessage = loopCheck.Message + ": " + errMsg
+		})
+		return
+	}
+	if task.RetryCount < task.MaxRetries {
+		retrying, rErr := e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateRetrying, "worker", func(t *domain.Task) {
+			t.RetryCount++
+			t.ErrorMessage = errMsg
+		})
+		if rErr == nil {
+			_, _ = e.store.TransitionTaskFenced(ctx, retrying.ID, retrying.LeaseToken, domain.StateQueued, "worker", nil)
+		}
+		return
+	}
+	_, _ = e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateFailed, "worker", func(t *domain.Task) {
+		t.ErrorMessage = errMsg
+	})
+}
+
+func (e *Engine) savePatchArtifact(taskID string, leaseToken int64, diffText string) error {
+	path := filepath.Join(e.cfg.DataDir, "artifacts", fmt.Sprintf("%s-lease%d.patch", taskID, leaseToken))
+	return os.WriteFile(path, []byte(diffText), 0o644)
+}
+
+// GetTaskDiff returns the latest diff text captured for taskID (live worktree or persisted patch artifact).
+func (e *Engine) GetTaskDiff(ctx context.Context, taskID string) (string, error) {
+	task, err := e.store.GetTask(ctx, taskID)
+	if err != nil {
+		return "", err
+	}
+	if task.WorkspacePath != "" {
+		if _, err := os.Stat(task.WorkspacePath); err == nil {
+			diffText, _, _, err := e.compute.DiffWorkspace(ctx, &provider.Workspace{
+				TaskID:      task.ID,
+				LeaseToken:  task.LeaseToken,
+				Path:        task.WorkspacePath,
+				BaselineSHA: task.BaselineCommit,
+			})
+			if err == nil {
+				return diffText, nil
+			}
+		}
+	}
+	pattern := filepath.Join(e.cfg.DataDir, "artifacts", task.ID+"-lease*.patch")
+	matches, _ := filepath.Glob(pattern)
+	if len(matches) == 0 {
+		return "", nil
+	}
+	data, err := os.ReadFile(matches[len(matches)-1])
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+// ApproveTask passes the mandatory human approval gate and marks the task COMPLETED.
+func (e *Engine) ApproveTask(ctx context.Context, taskID, actor, reason string) (domain.Task, error) {
+	task, err := e.store.GetTask(ctx, taskID)
+	if err != nil {
+		return domain.Task{}, err
+	}
+	if task.State != domain.StateAwaitingApproval {
+		return domain.Task{}, fmt.Errorf("task %s is in state %s, expected AWAITING_APPROVAL", taskID, task.State)
+	}
+	if actor == "" {
+		actor = "human_operator"
+	}
+	_, _ = e.store.ResolveApproval(ctx, taskID, domain.ApprovalApproved, actor, reason)
+	updated, err := e.store.TransitionTaskUnfenced(ctx, taskID, domain.StateCompleted, actor, reason, nil)
+	if err != nil {
+		return domain.Task{}, err
+	}
+	e.cleanupTaskWorkspace(ctx, updated)
+	return updated, nil
+}
+
+// RejectTask rejects an awaiting task and moves it to FAILED.
+func (e *Engine) RejectTask(ctx context.Context, taskID, actor, reason string) (domain.Task, error) {
+	task, err := e.store.GetTask(ctx, taskID)
+	if err != nil {
+		return domain.Task{}, err
+	}
+	if task.State != domain.StateAwaitingApproval {
+		return domain.Task{}, fmt.Errorf("task %s is in state %s, expected AWAITING_APPROVAL", taskID, task.State)
+	}
+	if actor == "" {
+		actor = "human_operator"
+	}
+	_, _ = e.store.ResolveApproval(ctx, taskID, domain.ApprovalRejected, actor, reason)
+	updated, err := e.store.TransitionTaskUnfenced(ctx, taskID, domain.StateFailed, actor, reason, func(t *domain.Task) {
+		t.ErrorMessage = "rejected by operator: " + reason
+	})
+	if err != nil {
+		return domain.Task{}, err
+	}
+	e.cleanupTaskWorkspace(ctx, updated)
+	return updated, nil
+}
+
+// RequestRework sends a task back to the queue with bounded rework cycle enforcement.
+func (e *Engine) RequestRework(ctx context.Context, taskID, actor, reason string) (domain.Task, error) {
+	task, err := e.store.GetTask(ctx, taskID)
+	if err != nil {
+		return domain.Task{}, err
+	}
+	if actor == "" {
+		actor = "human_operator"
+	}
+	if task.State == domain.StateAwaitingApproval {
+		_, _ = e.store.ResolveApproval(ctx, taskID, domain.ApprovalReworkRequested, actor, reason)
+	}
+	if task.ReworkCount >= task.MaxReworkCycles {
+		esc, err := e.store.TransitionTaskUnfenced(ctx, taskID, domain.StateEscalated, actor, "rework limit reached", func(t *domain.Task) {
+			t.MASTFailureCode = string(mast.CodeStepRepetition)
+			t.ErrorMessage = fmt.Sprintf("rework_count=%d reached max_rework_cycles=%d", t.ReworkCount, t.MaxReworkCycles)
+		})
+		if err == nil {
+			e.cleanupTaskWorkspace(ctx, esc)
+		}
+		return esc, err
+	}
+
+	tl, pl, lErr := e.store.GetLedgers(ctx, taskID)
+	if lErr == nil {
+		tl.ReworkFeedback = append(tl.ReworkFeedback, reason)
+		pl.CurrentStep = string(domain.StateReworkRequested)
+		pl.NextAction = "requeue_for_rework"
+		_ = e.store.UpsertLedgers(ctx, tl, pl)
+	}
+
+	_, err = e.store.TransitionTaskUnfenced(ctx, taskID, domain.StateReworkRequested, actor, reason, func(t *domain.Task) {
+		t.ReworkCount++
+	})
+	if err != nil {
+		return domain.Task{}, err
+	}
+	e.cleanupTaskWorkspace(ctx, task)
+	updated, err := e.store.TransitionTaskUnfenced(ctx, taskID, domain.StateQueued, actor, "requeued after rework request", nil)
+	if err == nil {
+		e.Wake()
+	}
+	return updated, err
+}
+
+// PauseTask pauses a queued or active task cleanly and cancels active worker execution.
+func (e *Engine) PauseTask(ctx context.Context, taskID, actor, reason string) (domain.Task, error) {
+	task, err := e.store.GetTask(ctx, taskID)
+	if err != nil {
+		return domain.Task{}, err
+	}
+	e.cancelActive(taskID)
+	prev := task.State
+	return e.store.TransitionTaskUnfenced(ctx, taskID, domain.StatePaused, actor, reason, func(t *domain.Task) {
+		t.PrePauseState = prev
+	})
+}
+
+// ResumeTask unpauses a paused task back to QUEUED (or AWAITING_APPROVAL if paused there).
+func (e *Engine) ResumeTask(ctx context.Context, taskID, actor string) (domain.Task, error) {
+	task, err := e.store.GetTask(ctx, taskID)
+	if err != nil {
+		return domain.Task{}, err
+	}
+	if task.State != domain.StatePaused {
+		return domain.Task{}, fmt.Errorf("task %s is not PAUSED (state=%s)", taskID, task.State)
+	}
+	target := domain.StateQueued
+	if task.PrePauseState == domain.StateAwaitingApproval {
+		target = domain.StateAwaitingApproval
+	}
+	updated, err := e.store.TransitionTaskUnfenced(ctx, taskID, target, actor, "resumed by operator", func(t *domain.Task) {
+		t.PrePauseState = ""
+	})
+	if err == nil {
+		e.Wake()
+	}
+	return updated, err
+}
+
+// CancelTask cancels an active or queued task and cleans up its workspace and child processes.
+func (e *Engine) CancelTask(ctx context.Context, taskID, actor, reason string) (domain.Task, error) {
+	task, err := e.store.GetTask(ctx, taskID)
+	if err != nil {
+		return domain.Task{}, err
+	}
+	if domain.IsTerminal(task.State) {
+		return task, nil
+	}
+	if _, err := e.store.TransitionTaskUnfenced(ctx, taskID, domain.StateCancelling, actor, reason, nil); err != nil {
+		return domain.Task{}, err
+	}
+	e.cancelActive(taskID)
+	cancelled, err := e.store.TransitionTaskUnfenced(ctx, taskID, domain.StateCancelled, actor, reason, nil)
+	if err == nil {
+		e.cleanupTaskWorkspace(ctx, task)
+	}
+	return cancelled, err
+}
+
+func (e *Engine) cancelActive(taskID string) {
+	e.mu.Lock()
+	cancel, ok := e.activeCancels[taskID]
+	e.mu.Unlock()
+	if ok {
+		cancel()
+	}
+}
+
+func (e *Engine) cleanupTaskWorkspace(ctx context.Context, task domain.Task) {
+	if task.WorkspacePath == "" {
+		return
+	}
+	proj, err := e.store.GetProject(ctx, task.ProjectID)
+	repoPath := ""
+	if err == nil {
+		repoPath = proj.RepoPath
+	}
+	_ = e.compute.CleanupWorkspace(ctx, &provider.Workspace{
+		TaskID:   task.ID,
+		RepoPath: repoPath,
+		Path:     task.WorkspacePath,
+	})
+}
