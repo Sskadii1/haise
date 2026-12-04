@@ -20,7 +20,8 @@
 6. **C6 — Adaptive Worker Allocation:** C5 + dynamic Workers 1–4 DAG concurrency & online credit tracking.
 7. **C7 — Complete HAISE + Supervisor:** C6 + Shadow-Mode / active Supervisor evaluation.
 
-### Recorded Metrics per Configuration
+### Recorded Metrics per Configuration (`debate_telemetry` + P9 Harness)
+- Persisted P2 research telemetry (`debate.DebateTelemetry` via `debate_telemetry` table and `GET /api/v1/tasks/{id}/debate`): `IndependentAnalysisMs`, `DebateDurationMs`, `TotalDurationMs`, `ProviderCalls`, `ClaimsTotal/Supported/Refuted/Unresolved`, `RepeatedArguments`, `VerificationActions`, `DebateRounds`, `PlanAcceptanceOutcome`, `HumanInterventionRequired`, `PeakRSSBytes`, and `ObservableTokenUsage` (recorded strictly as `"UNKNOWN"` unless directly returned by the provider adapter — never estimated or fabricated).
 - Pass rate (verified test pass without post-hoc regressions).
 - Regression rate on existing test suite.
 - Human intervention count & rework cycles.

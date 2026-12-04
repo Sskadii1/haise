@@ -1,12 +1,17 @@
 package store
 
+import (
+	"database/sql"
+	"fmt"
+)
+
 const schemaSQL = `
 CREATE TABLE IF NOT EXISTS meta (
 	key   TEXT PRIMARY KEY,
 	value TEXT NOT NULL
 );
 
-INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '1');
+INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '2');
 INSERT OR IGNORE INTO meta (key, value) VALUES ('lease_counter', '0');
 
 CREATE TABLE IF NOT EXISTS projects (
@@ -23,37 +28,44 @@ CREATE TABLE IF NOT EXISTS projects (
 );
 
 CREATE TABLE IF NOT EXISTS tasks (
-	id                TEXT PRIMARY KEY,
-	idempotency_key   TEXT UNIQUE,
-	project_id        TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-	title             TEXT NOT NULL,
-	description       TEXT NOT NULL,
-	complexity        TEXT NOT NULL,
-	provider_id       TEXT NOT NULL,
-	state             TEXT NOT NULL,
-	pre_pause_state   TEXT NOT NULL DEFAULT '',
-	priority          INTEGER NOT NULL DEFAULT 0,
-	baseline_commit   TEXT NOT NULL DEFAULT '',
-	workspace_path    TEXT NOT NULL DEFAULT '',
-	assigned_node_id  TEXT NOT NULL DEFAULT '',
-	lease_owner       TEXT NOT NULL DEFAULT '',
-	lease_token       INTEGER NOT NULL DEFAULT 0,
-	lease_expires_at  TEXT,
-	verify_command    TEXT NOT NULL DEFAULT '',
-	require_approval  INTEGER NOT NULL DEFAULT 0,
-	spec_payload      TEXT NOT NULL DEFAULT '',
-	tool_category     TEXT NOT NULL DEFAULT 'standard',
-	max_retries       INTEGER NOT NULL DEFAULT 2,
-	retry_count       INTEGER NOT NULL DEFAULT 0,
-	max_rework_cycles INTEGER NOT NULL DEFAULT 2,
-	rework_count      INTEGER NOT NULL DEFAULT 0,
-	max_debate_rounds INTEGER NOT NULL DEFAULT 2,
-	budget_seconds    INTEGER NOT NULL DEFAULT 300,
-	mast_failure_code TEXT NOT NULL DEFAULT '',
-	error_message     TEXT NOT NULL DEFAULT '',
-	created_at        TEXT NOT NULL,
-	updated_at        TEXT NOT NULL,
-	completed_at      TEXT
+	id                    TEXT PRIMARY KEY,
+	idempotency_key       TEXT UNIQUE,
+	project_id            TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+	title                 TEXT NOT NULL,
+	description           TEXT NOT NULL,
+	complexity            TEXT NOT NULL,
+	provider_id           TEXT NOT NULL,
+	sublead_a_provider_id TEXT NOT NULL DEFAULT '',
+	sublead_b_provider_id TEXT NOT NULL DEFAULT '',
+	sublead_a_account_id  TEXT NOT NULL DEFAULT '',
+	sublead_b_account_id  TEXT NOT NULL DEFAULT '',
+	state                 TEXT NOT NULL,
+	pre_pause_state       TEXT NOT NULL DEFAULT '',
+	priority              INTEGER NOT NULL DEFAULT 0,
+	baseline_commit       TEXT NOT NULL DEFAULT '',
+	workspace_path        TEXT NOT NULL DEFAULT '',
+	assigned_node_id      TEXT NOT NULL DEFAULT '',
+	lease_owner           TEXT NOT NULL DEFAULT '',
+	lease_token           INTEGER NOT NULL DEFAULT 0,
+	lease_expires_at      TEXT,
+	verify_command        TEXT NOT NULL DEFAULT '',
+	require_approval      INTEGER NOT NULL DEFAULT 0,
+	spec_payload          TEXT NOT NULL DEFAULT '',
+	tool_category         TEXT NOT NULL DEFAULT 'standard',
+	max_retries           INTEGER NOT NULL DEFAULT 2,
+	retry_count           INTEGER NOT NULL DEFAULT 0,
+	max_rework_cycles     INTEGER NOT NULL DEFAULT 2,
+	rework_count          INTEGER NOT NULL DEFAULT 0,
+	max_debate_rounds     INTEGER NOT NULL DEFAULT 2,
+	max_provider_calls    INTEGER NOT NULL DEFAULT 10,
+	budget_seconds        INTEGER NOT NULL DEFAULT 300,
+	debate_budget_seconds INTEGER NOT NULL DEFAULT 120,
+	synthesized_plan_hash TEXT NOT NULL DEFAULT '',
+	mast_failure_code     TEXT NOT NULL DEFAULT '',
+	error_message         TEXT NOT NULL DEFAULT '',
+	created_at            TEXT NOT NULL,
+	updated_at            TEXT NOT NULL,
+	completed_at          TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_tasks_state_priority ON tasks(state, priority DESC, created_at ASC);
@@ -100,6 +112,55 @@ CREATE TABLE IF NOT EXISTS hypotheses (
 	UNIQUE(task_id, agent_role, round)
 );
 
+CREATE TABLE IF NOT EXISTS sublead_submissions (
+	id               TEXT NOT NULL,
+	task_id          TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+	attempt          INTEGER NOT NULL,
+	round            INTEGER NOT NULL,
+	agent_role       TEXT NOT NULL,
+	provider_id      TEXT NOT NULL DEFAULT '',
+	baseline_commit  TEXT NOT NULL,
+	canonical_sha256 TEXT NOT NULL,
+	payload_json     TEXT NOT NULL,
+	revealed         INTEGER NOT NULL DEFAULT 0,
+	lease_token      INTEGER NOT NULL DEFAULT 0,
+	created_at       TEXT NOT NULL,
+	revealed_at      TEXT,
+	PRIMARY KEY (task_id, attempt, round, agent_role)
+);
+
+CREATE TABLE IF NOT EXISTS debate_rounds (
+	task_id     TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+	attempt     INTEGER NOT NULL,
+	round       INTEGER NOT NULL,
+	round_json  TEXT NOT NULL,
+	lease_token INTEGER NOT NULL DEFAULT 0,
+	created_at  TEXT NOT NULL,
+	PRIMARY KEY (task_id, attempt, round)
+);
+
+CREATE TABLE IF NOT EXISTS synthesized_plans (
+	task_id         TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+	attempt         INTEGER NOT NULL,
+	plan_id         TEXT NOT NULL,
+	baseline_commit TEXT NOT NULL,
+	plan_sha256     TEXT NOT NULL,
+	plan_json       TEXT NOT NULL,
+	decision_json   TEXT NOT NULL,
+	validated       INTEGER NOT NULL DEFAULT 0,
+	lease_token     INTEGER NOT NULL DEFAULT 0,
+	created_at      TEXT NOT NULL,
+	PRIMARY KEY (task_id, attempt)
+);
+
+CREATE TABLE IF NOT EXISTS debate_telemetry (
+	task_id        TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+	attempt        INTEGER NOT NULL,
+	telemetry_json TEXT NOT NULL,
+	updated_at     TEXT NOT NULL,
+	PRIMARY KEY (task_id, attempt)
+);
+
 CREATE TABLE IF NOT EXISTS evidence (
 	id             TEXT PRIMARY KEY,
 	task_id        TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -118,15 +179,19 @@ CREATE TABLE IF NOT EXISTS evidence (
 CREATE INDEX IF NOT EXISTS idx_evidence_task ON evidence(task_id, created_at ASC);
 
 CREATE TABLE IF NOT EXISTS approvals (
-	id           TEXT PRIMARY KEY,
-	task_id      TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-	gate_type    TEXT NOT NULL,
-	status       TEXT NOT NULL,
-	requested_by TEXT NOT NULL,
-	decided_by   TEXT NOT NULL DEFAULT '',
-	reason       TEXT NOT NULL DEFAULT '',
-	created_at   TEXT NOT NULL,
-	decided_at   TEXT
+	id              TEXT PRIMARY KEY,
+	task_id         TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+	gate_type       TEXT NOT NULL,
+	status          TEXT NOT NULL,
+	baseline_commit TEXT NOT NULL DEFAULT '',
+	artifact_hash   TEXT NOT NULL DEFAULT '',
+	plan_hash       TEXT NOT NULL DEFAULT '',
+	lease_token     INTEGER NOT NULL DEFAULT 0,
+	requested_by    TEXT NOT NULL,
+	decided_by      TEXT NOT NULL DEFAULT '',
+	reason          TEXT NOT NULL DEFAULT '',
+	created_at      TEXT NOT NULL,
+	decided_at      TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_approvals_task ON approvals(task_id, created_at DESC);
@@ -178,3 +243,74 @@ CREATE TABLE IF NOT EXISTS events (
 
 CREATE INDEX IF NOT EXISTS idx_events_task ON events(task_id, seq ASC);
 `
+
+func migrateV2(db *sql.DB) error {
+	taskCols := []struct {
+		name string
+		ddl  string
+	}{
+		{"sublead_a_provider_id", `ALTER TABLE tasks ADD COLUMN sublead_a_provider_id TEXT NOT NULL DEFAULT ''`},
+		{"sublead_b_provider_id", `ALTER TABLE tasks ADD COLUMN sublead_b_provider_id TEXT NOT NULL DEFAULT ''`},
+		{"sublead_a_account_id", `ALTER TABLE tasks ADD COLUMN sublead_a_account_id TEXT NOT NULL DEFAULT ''`},
+		{"sublead_b_account_id", `ALTER TABLE tasks ADD COLUMN sublead_b_account_id TEXT NOT NULL DEFAULT ''`},
+		{"max_provider_calls", `ALTER TABLE tasks ADD COLUMN max_provider_calls INTEGER NOT NULL DEFAULT 10`},
+		{"debate_budget_seconds", `ALTER TABLE tasks ADD COLUMN debate_budget_seconds INTEGER NOT NULL DEFAULT 120`},
+		{"synthesized_plan_hash", `ALTER TABLE tasks ADD COLUMN synthesized_plan_hash TEXT NOT NULL DEFAULT ''`},
+	}
+	if err := ensureColumns(db, "tasks", taskCols); err != nil {
+		return err
+	}
+
+	approvalCols := []struct {
+		name string
+		ddl  string
+	}{
+		{"baseline_commit", `ALTER TABLE approvals ADD COLUMN baseline_commit TEXT NOT NULL DEFAULT ''`},
+		{"artifact_hash", `ALTER TABLE approvals ADD COLUMN artifact_hash TEXT NOT NULL DEFAULT ''`},
+		{"plan_hash", `ALTER TABLE approvals ADD COLUMN plan_hash TEXT NOT NULL DEFAULT ''`},
+		{"lease_token", `ALTER TABLE approvals ADD COLUMN lease_token INTEGER NOT NULL DEFAULT 0`},
+	}
+	if err := ensureColumns(db, "approvals", approvalCols); err != nil {
+		return err
+	}
+
+	_, err := db.Exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '2')`)
+	return err
+}
+
+func ensureColumns(db *sql.DB, table string, cols []struct {
+	name string
+	ddl  string
+}) error {
+	rows, err := db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	if err != nil {
+		return err
+	}
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		existing[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	for _, c := range cols {
+		if !existing[c.name] {
+			if _, err := db.Exec(c.ddl); err != nil {
+				return fmt.Errorf("migrate %s.%s: %w", table, c.name, err)
+			}
+		}
+	}
+	return nil
+}

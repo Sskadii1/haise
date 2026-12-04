@@ -8,8 +8,11 @@ import (
 )
 
 func TestValidateServerBind(t *testing.T) {
-	if err := ValidateServerBind("127.0.0.1:8372", "", "control_plane"); err != nil {
-		t.Fatalf("expected loopback bind allowed, got: %v", err)
+	if err := ValidateServerBind("127.0.0.1:8372", "loopback-secret", "control_plane"); err != nil {
+		t.Fatalf("expected loopback bind with token allowed, got: %v", err)
+	}
+	if err := ValidateServerBind("127.0.0.1:8372", "", "control_plane"); !errors.Is(err, ErrPolicyDenied) {
+		t.Fatalf("expected loopback bind without token denied, got: %v", err)
 	}
 	if err := ValidateServerBind("100.92.14.5:8372", "secret-token", "control_plane"); err != nil {
 		t.Fatalf("expected Tailscale bind with token allowed, got: %v", err)

@@ -6,3 +6,4 @@ bin/
 *.log
 .haise/
 tmp/
+*.token

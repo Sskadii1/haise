@@ -133,14 +133,36 @@
           <label>Complexity
             <select name="complexity">
               <option value="trivial">trivial (fast-path)</option>
+              <option value="standard">standard (1-round Dual-Sublead)</option>
               <option value="complex">complex (Dual-Sublead)</option>
+              <option value="high_uncertainty">high_uncertainty (strict Dual-Sublead)</option>
             </select>
           </label>
-          <label>Provider
+          <label>Worker Provider
             <select name="provider_id">
               <option value="mock">mock (deterministic)</option>
               <option value="cli-codex">cli-codex</option>
               <option value="cli-antigravity">cli-antigravity</option>
+              <option value="cli-copilot">cli-copilot</option>
+            </select>
+          </label>
+        </div>
+        <div class="row-2">
+          <label>Sublead A Provider
+            <select name="sublead_a_provider_id">
+              <option value="">auto (default cli-codex)</option>
+              <option value="mock">mock</option>
+              <option value="cli-codex">cli-codex</option>
+              <option value="cli-antigravity">cli-antigravity</option>
+              <option value="cli-copilot">cli-copilot</option>
+            </select>
+          </label>
+          <label>Sublead B Provider
+            <select name="sublead_b_provider_id">
+              <option value="">auto (default cli-antigravity)</option>
+              <option value="mock">mock</option>
+              <option value="cli-antigravity">cli-antigravity</option>
+              <option value="cli-codex">cli-codex</option>
               <option value="cli-copilot">cli-copilot</option>
             </select>
           </label>

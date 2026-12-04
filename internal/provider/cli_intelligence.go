@@ -4,41 +4,56 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 )
 
 var ErrProviderUnavailable = errors.New("external intelligence provider CLI unavailable")
 
-// CLIProfile mirrors Gas City's verified CLI invocation metadata without inventing unavailable adapters.
+// CLIProfile stores official CLI invocation conventions aligned with Gas City profiles
+// and split between read-only analysis/debate modes and workspace-write execution modes.
 type CLIProfile struct {
-	ID         string
-	Binary     string
-	AltBinary  string
-	DefaultArgs []string
+	ID           string
+	Binary       string
+	AltBinary    string
+	ReadOnlyArgs []string
+	WriteArgs    []string
+	AuthEnvVars  []string
+	AuthFileRel  string
 }
 
 var KnownCLIProfiles = map[string]CLIProfile{
 	"cli-codex": {
-		ID:          "cli-codex",
-		Binary:      "codex",
-		DefaultArgs: []string{"exec", "--full-auto"},
+		ID:           "cli-codex",
+		Binary:       "codex",
+		ReadOnlyArgs: []string{"exec", "--sandbox", "read-only", "--ask-for-approval", "never"},
+		WriteArgs:    []string{"exec", "--sandbox", "workspace-write", "--ask-for-approval", "never"},
+		AuthEnvVars:  []string{"OPENAI_API_KEY"},
+		AuthFileRel:  ".codex/auth.json",
 	},
 	"cli-antigravity": {
-		ID:        "cli-antigravity",
-		Binary:    "agy",
-		AltBinary: "antigravity",
+		ID:           "cli-antigravity",
+		Binary:       "agy",
+		AltBinary:    "antigravity",
+		ReadOnlyArgs: []string{"--print", "--mode", "plan"},
+		WriteArgs:    []string{"--print", "--mode", "accept-edits"},
+		AuthEnvVars:  []string{"GEMINI_API_KEY", "GOOGLE_API_KEY"},
+		AuthFileRel:  ".config/antigravity",
 	},
 	"cli-copilot": {
-		ID:          "cli-copilot",
-		Binary:      "copilot",
-		DefaultArgs: []string{"-p"},
+		ID:           "cli-copilot",
+		Binary:       "copilot",
+		ReadOnlyArgs: []string{"--no-ask-user", "-p"},
+		WriteArgs:    []string{"--yolo", "--no-ask-user", "-p"},
+		AuthEnvVars:  []string{"COPILOT_GITHUB_TOKEN", "COPILOT_PROVIDER_API_KEY", "GH_TOKEN"},
 	},
 }
 
 // CLIIntelligenceProvider wraps external coding agent CLIs (codex, agy, copilot) honestly:
-// if the binary is absent, Probe returns CONFIG_BLOCKER and ExecuteTurn fails cleanly without simulation.
+// absent binaries report CONFIG_BLOCKER; installed binaries missing credentials report AUTH_BLOCKER.
 type CLIIntelligenceProvider struct {
 	profile CLIProfile
 	compute ComputeProvider
@@ -67,6 +82,22 @@ func (c *CLIIntelligenceProvider) resolveBinary() (string, error) {
 	return "", fmt.Errorf("%w: binary %q not found on PATH", ErrProviderUnavailable, c.profile.Binary)
 }
 
+func (c *CLIIntelligenceProvider) hasAuthSignal() bool {
+	for _, envKey := range c.profile.AuthEnvVars {
+		if strings.TrimSpace(os.Getenv(envKey)) != "" {
+			return true
+		}
+	}
+	if c.profile.AuthFileRel != "" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if _, err := os.Stat(filepath.Join(home, c.profile.AuthFileRel)); err == nil {
+				return true
+			}
+		}
+	}
+	return len(c.profile.AuthEnvVars) == 0 && c.profile.AuthFileRel == ""
+}
+
 func (c *CLIIntelligenceProvider) Probe(ctx context.Context) CapabilityStatus {
 	bin, err := c.resolveBinary()
 	if err != nil {
@@ -80,13 +111,24 @@ func (c *CLIIntelligenceProvider) Probe(ctx context.Context) CapabilityStatus {
 			CheckedAt: time.Now().UTC(),
 		}
 	}
+	if !c.hasAuthSignal() {
+		return CapabilityStatus{
+			ID:        c.profile.ID,
+			Kind:      "intelligence",
+			Readiness: ReadinessAuthBlocker,
+			Available: false,
+			Binary:    bin,
+			Detail:    fmt.Sprintf("binary present at %s but no configured env/auth file detected", bin),
+			CheckedAt: time.Now().UTC(),
+		}
+	}
 	return CapabilityStatus{
 		ID:        c.profile.ID,
 		Kind:      "intelligence",
 		Readiness: ReadinessReady,
 		Available: true,
 		Binary:    bin,
-		Detail:    "CLI binary present on PATH (runtime authentication verified on execution)",
+		Detail:    "CLI binary and local credential signal present (authoritative check runs on live turn)",
 		CheckedAt: time.Now().UTC(),
 	}
 }
@@ -100,12 +142,23 @@ func (c *CLIIntelligenceProvider) ExecuteTurn(ctx context.Context, input TurnInp
 		return nil, errors.New("compute provider required to execute CLI intelligence turn")
 	}
 
-	prompt := fmt.Sprintf("Task: %s\n\n%s", input.Title, input.Description)
+	prompt := fmt.Sprintf("Task: %s\nRole: %s\nPhase: %s\nBaseline: %s\n\n%s",
+		input.Title, input.AgentRole, input.Phase, input.BaselineSHA, input.Description)
+	if input.StructuredContextJSON != "" {
+		prompt += "\n\nStructured Context JSON:\n" + input.StructuredContextJSON
+	}
 	if len(input.ReworkFeedback) > 0 {
 		prompt += "\n\nRework feedback:\n- " + strings.Join(input.ReworkFeedback, "\n- ")
 	}
+	if input.Phase == "sublead_analysis" || input.Phase == "sublead_debate" {
+		prompt += "\n\nRespond ONLY with a single JSON object conforming to schema version haise.p2.v1 EngineeringHypothesis. Do not modify repository files."
+	}
+
 	quotedPrompt := "'" + strings.ReplaceAll(prompt, "'", `'\''`) + "'"
-	args := append([]string{}, c.profile.DefaultArgs...)
+	args := append([]string{}, c.profile.WriteArgs...)
+	if input.ReadOnly {
+		args = append([]string{}, c.profile.ReadOnlyArgs...)
+	}
 	args = append(args, quotedPrompt)
 	cmdLine := bin + " " + strings.Join(args, " ")
 
@@ -128,12 +181,31 @@ func (c *CLIIntelligenceProvider) ExecuteTurn(ctx context.Context, input TurnInp
 		}, fmt.Errorf("provider %s failed (exit %d): %s", c.profile.ID, res.ExitCode, strings.TrimSpace(res.Stderr))
 	}
 
+	structured := ""
+	if input.Phase == "sublead_analysis" || input.Phase == "sublead_debate" {
+		structured = extractJSONBlock(res.Stdout)
+	}
+
 	return &TurnOutput{
 		ProviderID:      c.profile.ID,
 		Summary:         fmt.Sprintf("%s turn completed", c.profile.ID),
+		StructuredJSON:  structured,
 		ClaimedComplete: true,
 		Stdout:          res.Stdout,
 		Stderr:          res.Stderr,
 		DurationMs:      res.DurationMs,
 	}, nil
+}
+
+func extractJSONBlock(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
+		return trimmed
+	}
+	start := strings.Index(trimmed, "{")
+	end := strings.LastIndex(trimmed, "}")
+	if start >= 0 && end > start {
+		return trimmed[start : end+1]
+	}
+	return trimmed
 }

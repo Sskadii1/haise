@@ -25,13 +25,16 @@ Classification taxonomy strictly follows Phase P0 directive:
 | Isolated Git Worktree Execution + SHA-256 Diff Artifacts | `VERIFIED_BY_TEST` | `internal/provider/local_compute.go` (`TestWorktreeIsolationAndDiffHashing`) |
 | Process-Group (`Setpgid`) Cancellation & Cleanup | `VERIFIED_BY_TEST` | `internal/provider/local_compute.go` (`TestProcessGroupCancellationKillsChildTree`) |
 | Deterministic `mock` IntelligenceProvider | `VERIFIED_BY_TEST` | `internal/provider/mock_intelligence.go` |
-| External CLI Adapters (`cli-codex`, `cli-antigravity`, `cli-copilot`) | `VERIFIED_IN_CODE` | `internal/provider/cli_intelligence.go`; live runtime blocked on missing binaries (`CONFIG_BLOCKER` on devbox) |
-| HTTP Control-Plane API + Bearer Token Auth + Secret Redaction | `VERIFIED_BY_TEST` | `internal/api/server.go` (`TestAPIAuthAndDashboardServing`) |
+| External CLI Adapters (`cli-codex`, `cli-antigravity`, `cli-copilot`) with Read-Only vs Write Flags | `VERIFIED_IN_CODE` | `internal/provider/cli_intelligence.go`; live runtime blocked on missing binaries (`CONFIG_BLOCKER` / `P2_BLOCKED` on devbox) |
+| HTTP Control-Plane API + Fail-Closed Bearer Auth + Auto `0600` Token | `VERIFIED_BY_TEST` | `internal/api/server.go`, `internal/policy/policy.go`, `cmd/haise/main.go` (`TestAPIAuthAndDashboardServing`, `TestAPIFailClosedAuthAndSecretRedaction`) |
+| Expanded Secret Redaction (`internal/redact`) | `VERIFIED_BY_TEST` | Scrubs 8 env keys + `Bearer`/`sk-`/`gh*`/`github_pat_`/`AIza` across HTTP, SSE, and DB excerpts (`TestRedactorScrubsPatternsAndLiterals`) |
 | Reconnectable SSE (`Last-Event-ID` Replay & Deduplication) | `VERIFIED_BY_TEST` | `internal/api/sse.go` (`TestSSEReconnectReplayAndTaskWorkflow`) |
-| Embedded Mobile-First Dashboard UI (`360px+` responsive) | `VERIFIED_BY_TEST` | `internal/ui/` served at `/` (`HTTP 200` verified) |
-| `haise doctor` Live Toolchain & Blocker Probe | `VERIFIED_IN_CODE` | `internal/provider/toolchain_probe.go` |
-| Multi-Round Cross-Provider Sublead Debate (Codex vs Antigravity) | `REQUIRES_EXTENSION` | Scheduled for **P2** (P1 has commit-reveal + complex flow foundation) |
-| Elastic Worker Pool (Workers 1–4) & Role Credit Scoring | `REQUIRES_EXTENSION` | Scheduled for **P3** |
+| Embedded Mobile-First Dashboard UI (`360px+` + P2 Debate View) | `VERIFIED_BY_TEST` | `internal/ui/` served at `/` (`HTTP 200` verified) |
+| `haise doctor` Live Toolchain & Blocker Probe | `VERIFIED_BY_TEST` | `internal/provider/toolchain_probe.go` (executed directly in verification) |
+| Evidence-Grounded Dual-Sublead Debate & DAG Synthesis (`mock` / Test Providers) | `VERIFIED_BY_TEST` | `internal/debate/` + `internal/controlplane/p2_test.go` + `scripts/verify_p2_e2e.sh` (`P2_MOCK_VALIDATED`) |
+| Live Cross-Provider Sublead Debate (`cli-codex` vs `cli-antigravity`) | `REQUIRES_EXTENSION` | Control plane & CLI args ready (`P2_MOCK_VALIDATED`); live execution `P2_BLOCKED` on `devbox` (`codex`/`agy` absent) until Node B/C test |
+| Commit/Artifact-Bound Human Approval Gate (`ApproveTaskBound`) | `VERIFIED_BY_TEST` | `internal/store/sqlite_p2.go`, `internal/api/server.go` (`TestHardening_ApprovalBoundToCommitAndArtifactHash`, HTTP `409` mismatch test) |
+| Elastic Worker Pool (Workers 1–4) & Role Credit Scoring | `REQUIRES_EXTENSION` | Scheduled for **P3** (consumes P2 `SynthesizedEngineeringPlan`) |
 | Multi-Node Tailscale Execution & Remote Worker Placement | `REQUIRES_EXTENSION` | Node auth/heartbeat store ready; remote worker runner scheduled for **P4** |
 | Google Colab Ephemeral Compute Provider (`google-colab-cli`) | `DOCUMENTED_ONLY` | Upstream `google-colab-cli` audited (Linux/macOS only); Go wrapper scheduled for **P5** |
 | Local LLM Supervisor & Shadow-Mode Benchmark Harness (`llama.cpp`) | `REQUIRES_EXTENSION` | Deterministic shadow stub in P1; local LLM integration scheduled for **P6** |

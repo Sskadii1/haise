@@ -28,9 +28,11 @@
   │         └─────────┬─────────┘           │
   │                   ▼                     │
   │   controlplane.Engine (Bounded Pool)    │
-  │   ├── policy (Bind, Scopes, Gates)      │
+  │   ├── debate (Peer Sublead A/B & DAG)   │
+  │   ├── policy (Bind, Auth, Scopes, Gate) │
   │   ├── mast   (FM-1.1, 1.3, 3.1, 3.2)    │
-  │   └── store.SQLiteStore (WAL + Fencing) │
+  │   ├── redact (Literals & Token Regexes) │
+  │   └── store.SQLiteStore (WAL + v2 Fence)│
   └─────────┬───────────────────┬───────────┘
             │                   │
             ▼                   ▼
@@ -45,24 +47,25 @@
 
 ## 3. Task Lifecycle State Machine
 
-- **Trivial Fast-Path:**  
-  `SUBMITTED -> VALIDATING -> QUEUED -> EXECUTING -> VERIFYING -> REVIEWING -> [AWAITING_APPROVAL ->] COMPLETED`
-- **Complex Engineering Loop:**  
-  `SUBMITTED -> VALIDATING -> QUEUED -> ANALYZING (blinded commits) -> DEBATING (reveal) -> PLANNING -> EXECUTING -> VERIFYING -> REVIEWING -> [AWAITING_APPROVAL ->] COMPLETED`
+- **Trivial Fast-Path (`trivial`):**  
+  `SUBMITTED -> VALIDATING -> QUEUED -> EXECUTING -> VERIFYING -> REVIEWING -> [AWAITING_APPROVAL ->] COMPLETED` (records `SKIPPED_TRIVIAL` telemetry with `0` Sublead calls).
+- **Dual-Sublead Engineering Loop (`standard`, `complex`, `high_uncertainty`):**  
+  `SUBMITTED -> VALIDATING -> QUEUED -> ANALYZING (read-only blind commits) -> DEBATING (atomic reveal, provenance check, VerificationRequests) -> PLANNING (DAG synthesis) -> EXECUTING -> VERIFYING -> REVIEWING -> [AWAITING_APPROVAL ->] COMPLETED`
 - **Recovery, Rework, Pause, Cancel:**  
   - Verification failure within retry budget -> `RETRYING -> QUEUED` (halted as `ESCALATED` with `FM-1.3_STEP_REPETITION` on identical repeating errors).
+  - Unresolved material disagreement, zero-evidence agreement, cyclic plan, or no-progress debate -> `ESCALATED` preserving all Sublead submissions, debate rounds, and resolution decision.
   - Operator rework -> `REWORK_REQUESTED -> QUEUED` (bounded by `max_rework_cycles`).
   - Operator pause/resume -> `PAUSED -> QUEUED` (or `AWAITING_APPROVAL`), bumping lease fencing token to invalidate any active worker.
   - Operator cancel -> `CANCELLING -> CANCELLED`, sending `SIGTERM -> SIGKILL` to `-pgid` and pruning isolated worktree.
 
 ---
 
-## 4. Monotonic Lease & Fencing Semantics
+## 4. Monotonic Lease Fencing & Bound Approvals
 
-Every lease acquisition (`AcquireTaskLease`) increments a persistent `meta.lease_counter` in SQLite. Both `SaveEvidenceFenced` and `TransitionTaskFenced` include `WHERE id = ? AND lease_token = ?`. Whenever a lease expires, a control-plane restarts (`RecoverInFlightTasks`), or an operator pauses/cancels/reworks a task, `lease_token` advances monotonically, ensuring stale workers receive `ErrStaleLease` and cannot commit outdated diffs or verification records.
+Every lease acquisition (`AcquireTaskLease`) increments a persistent `meta.lease_counter` in SQLite. All P2 mutations (`CommitSubmissionFenced`, `RevealRoundFenced`, `SaveDebateRoundFenced`, `SaveSynthesizedPlanFenced`, `SaveEvidenceFenced`, `TransitionTaskFenced`, and `AcceptVerificationAndGateFenced`) enforce `WHERE id = ? AND lease_token = ?`. When verification succeeds under human gating, `AcceptVerificationAndGateFenced` atomically binds a pending `ApprovalRecord` to `(BaselineCommit, ArtifactHash, PlanHash, LeaseToken)`; `ApproveTaskBound` rejects mismatched commits or artifact hashes (`ErrApprovalMismatch` -> HTTP `409`).
 
 ---
 
-## 5. Blinded Sublead Commit-Reveal Protocol
+## 5. Evidence-Grounded Blinded Commit-Reveal Protocol
 
-For `complex` tasks, `store.CommitHypothesis` computes the SHA-256 commitment of each Sublead's analysis JSON and sets `revealed = false`. `ListHypotheses` redacts `payload_json` until `RevealHypothesesIfBothCommitted` verifies both `sublead_a` and `sublead_b` have committed for that round, preventing anchor bias and premature conformity (`Should We Be Going MAD?`, ICML 2024).
+For non-trivial tasks (`standard`, `complex`, `high_uncertainty`), `debate.Coordinator` executes Sublead A (`cli-codex` default) and Sublead B (`cli-antigravity` default) in separate read-only detached Git worktrees pinned to `BaselineCommit`. Each `EngineeringHypothesis` (`haise.p2.v1`) is canonically serialized (`CanonicalMarshal`), SHA-256 hashed, and stored write-once in `sublead_submissions` (`revealed = 0`, `hypothesis.committed` event with hash only). `RevealRoundFenced` reveals both submissions atomically only after both peers commit. `ValidateHypothesisEvidence` deterministically checks references against `git show <BaselineCommit>:<path>` and `evidence` rows (**Provenance != Semantic Proof**), executing `VerificationRequest`s before `SynthesizeAndValidatePlan` builds a cycle-free DAG `SynthesizedEngineeringPlan`.

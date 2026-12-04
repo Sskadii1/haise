@@ -28,6 +28,9 @@ var (
 	ErrQuotaExceeded        = errors.New("provider quota exceeded")
 	ErrInvalidAuth          = errors.New("invalid node authentication token")
 	ErrBlindedRevealBlocked = errors.New("cannot reveal hypotheses until both subleads commit")
+	ErrImmutableSubmission  = errors.New("submission is immutable for this attempt and round")
+	ErrApprovalMismatch     = errors.New("approval binding does not match current commit or artifact hash")
+	ErrInvalidCommitment    = errors.New("invalid commitment hash or baseline commit")
 )
 
 // SQLiteStore implements durable state persistence on top of SQLite WAL mode.
@@ -69,6 +72,10 @@ func OpenSQLite(dbPath string) (*SQLiteStore, error) {
 	if _, err := db.Exec(schemaSQL); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
+	}
+	if err := migrateV2(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate v2: %w", err)
 	}
 
 	return &SQLiteStore{
@@ -375,10 +382,12 @@ func scanTask(scanner interface{ Scan(dest ...any) error }) (domain.Task, error)
 	var reqApp int
 	err := scanner.Scan(
 		&t.ID, &idemp, &t.ProjectID, &t.Title, &t.Description, &t.Complexity, &t.ProviderID,
+		&t.SubleadAProviderID, &t.SubleadBProviderID, &t.SubleadAAccountID, &t.SubleadBAccountID,
 		&t.State, &t.PrePauseState, &t.Priority, &t.BaselineCommit, &t.WorkspacePath,
 		&t.AssignedNodeID, &t.LeaseOwner, &t.LeaseToken, &leaseExp, &t.VerifyCommand,
 		&reqApp, &t.SpecPayload, &t.ToolCategory, &t.MaxRetries, &t.RetryCount,
-		&t.MaxReworkCycles, &t.ReworkCount, &t.MaxDebateRounds, &t.BudgetSeconds,
+		&t.MaxReworkCycles, &t.ReworkCount, &t.MaxDebateRounds, &t.MaxProviderCalls,
+		&t.BudgetSeconds, &t.DebateBudgetSeconds, &t.SynthesizedPlanHash,
 		&t.MASTFailureCode, &t.ErrorMessage, &createdStr, &updatedStr, &completed,
 	)
 	if err != nil {
@@ -407,10 +416,12 @@ func scanTask(scanner interface{ Scan(dest ...any) error }) (domain.Task, error)
 }
 
 const taskSelectCols = `id, idempotency_key, project_id, title, description, complexity, provider_id,
+	sublead_a_provider_id, sublead_b_provider_id, sublead_a_account_id, sublead_b_account_id,
 	state, pre_pause_state, priority, baseline_commit, workspace_path, assigned_node_id,
 	lease_owner, lease_token, lease_expires_at, verify_command, require_approval,
 	spec_payload, tool_category, max_retries, retry_count, max_rework_cycles, rework_count,
-	max_debate_rounds, budget_seconds, mast_failure_code, error_message, created_at, updated_at, completed_at`
+	max_debate_rounds, max_provider_calls, budget_seconds, debate_budget_seconds, synthesized_plan_hash,
+	mast_failure_code, error_message, created_at, updated_at, completed_at`
 
 func getTaskTx(ctx context.Context, tx *sql.Tx, id string) (domain.Task, error) {
 	row := tx.QueryRowContext(ctx, `SELECT `+taskSelectCols+` FROM tasks WHERE id = ?`, id)
@@ -480,6 +491,12 @@ func (s *SQLiteStore) SubmitTask(ctx context.Context, t domain.Task, dependsOnID
 	if t.BudgetSeconds <= 0 {
 		t.BudgetSeconds = 300
 	}
+	if t.DebateBudgetSeconds <= 0 {
+		t.DebateBudgetSeconds = 120
+	}
+	if t.MaxProviderCalls <= 0 {
+		t.MaxProviderCalls = 10
+	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -522,16 +539,20 @@ func (s *SQLiteStore) SubmitTask(ctx context.Context, t domain.Task, dependsOnID
 		ctx,
 		`INSERT INTO tasks (
 			id, idempotency_key, project_id, title, description, complexity, provider_id,
+			sublead_a_provider_id, sublead_b_provider_id, sublead_a_account_id, sublead_b_account_id,
 			state, pre_pause_state, priority, baseline_commit, workspace_path, assigned_node_id,
 			lease_owner, lease_token, lease_expires_at, verify_command, require_approval,
 			spec_payload, tool_category, max_retries, retry_count, max_rework_cycles, rework_count,
-			max_debate_rounds, budget_seconds, mast_failure_code, error_message, created_at, updated_at, completed_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			max_debate_rounds, max_provider_calls, budget_seconds, debate_budget_seconds, synthesized_plan_hash,
+			mast_failure_code, error_message, created_at, updated_at, completed_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		t.ID, idemp, t.ProjectID, t.Title, t.Description, string(t.Complexity), t.ProviderID,
+		t.SubleadAProviderID, t.SubleadBProviderID, t.SubleadAAccountID, t.SubleadBAccountID,
 		string(t.State), string(t.PrePauseState), t.Priority, t.BaselineCommit, t.WorkspacePath, t.AssignedNodeID,
 		t.LeaseOwner, t.LeaseToken, nil, t.VerifyCommand, boolToInt(t.RequireApproval),
 		t.SpecPayload, t.ToolCategory, t.MaxRetries, t.RetryCount, t.MaxReworkCycles, t.ReworkCount,
-		t.MaxDebateRounds, t.BudgetSeconds, t.MASTFailureCode, t.ErrorMessage, formatTime(t.CreatedAt), formatTime(t.UpdatedAt), nil,
+		t.MaxDebateRounds, t.MaxProviderCalls, t.BudgetSeconds, t.DebateBudgetSeconds, t.SynthesizedPlanHash,
+		t.MASTFailureCode, t.ErrorMessage, formatTime(t.CreatedAt), formatTime(t.UpdatedAt), nil,
 	)
 	if err != nil {
 		return domain.Task{}, false, err
@@ -742,13 +763,13 @@ func updateTaskFieldsTx(ctx context.Context, tx *sql.Tx, t domain.Task, whereLea
 	query := `UPDATE tasks SET
 		state = ?, pre_pause_state = ?, baseline_commit = ?, workspace_path = ?,
 		assigned_node_id = ?, lease_owner = ?, lease_token = ?, lease_expires_at = ?,
-		retry_count = ?, rework_count = ?, mast_failure_code = ?, error_message = ?,
+		retry_count = ?, rework_count = ?, synthesized_plan_hash = ?, mast_failure_code = ?, error_message = ?,
 		updated_at = ?, completed_at = ?
 		WHERE id = ?`
 	args := []any{
 		string(t.State), string(t.PrePauseState), t.BaselineCommit, t.WorkspacePath,
 		t.AssignedNodeID, t.LeaseOwner, t.LeaseToken, leaseExp,
-		t.RetryCount, t.ReworkCount, t.MASTFailureCode, t.ErrorMessage,
+		t.RetryCount, t.ReworkCount, t.SynthesizedPlanHash, t.MASTFailureCode, t.ErrorMessage,
 		formatTime(t.UpdatedAt), completed, t.ID,
 	}
 	if whereLeaseToken != nil {
@@ -1084,9 +1105,7 @@ func (s *SQLiteStore) ListEvidence(ctx context.Context, taskID string) ([]domain
 	return out, rows.Err()
 }
 
-// UpsertLedgers updates Magentic-One style TaskLedger and ProgressLedger atomically.
-func (s *SQLiteStore) UpsertLedgers(ctx context.Context, tl domain.TaskLedger, pl domain.ProgressLedger) error {
-	now := s.now()
+func upsertLedgersTx(ctx context.Context, tx *sql.Tx, tl domain.TaskLedger, pl domain.ProgressLedger, now time.Time) error {
 	tl.UpdatedAt = now
 	pl.UpdatedAt = now
 	facts, _ := json.Marshal(tl.KnownFacts)
@@ -1094,13 +1113,7 @@ func (s *SQLiteStore) UpsertLedgers(ctx context.Context, tl domain.TaskLedger, p
 	steps, _ := json.Marshal(tl.PlanSteps)
 	rework, _ := json.Marshal(tl.ReworkFeedback)
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	_, err = tx.ExecContext(
+	_, err := tx.ExecContext(
 		ctx,
 		`INSERT INTO task_ledgers (task_id, baseline_sha, known_facts_json, assumptions_json, plan_steps_json, rework_feedback_json, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -1131,7 +1144,19 @@ func (s *SQLiteStore) UpsertLedgers(ctx context.Context, tl domain.TaskLedger, p
 		   updated_at = excluded.updated_at`,
 		pl.TaskID, pl.CurrentStep, pl.LoopCount, pl.RepeatedFailCount, pl.LastAttemptHash, boolToInt(pl.Stalled), pl.StallReason, pl.NextAction, formatTime(now),
 	)
+	return err
+}
+
+// UpsertLedgers updates Magentic-One style TaskLedger and ProgressLedger atomically.
+func (s *SQLiteStore) UpsertLedgers(ctx context.Context, tl domain.TaskLedger, pl domain.ProgressLedger) error {
+	now := s.now()
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := upsertLedgersTx(ctx, tx, tl, pl, now); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -1286,6 +1311,35 @@ func (s *SQLiteStore) RevealHypothesesIfBothCommitted(ctx context.Context, taskI
 
 // ListHypotheses returns hypotheses for a task, redacting payload_json for unrevealed commitments.
 func (s *SQLiteStore) ListHypotheses(ctx context.Context, taskID string) ([]domain.HypothesisRecord, error) {
+	subs, err := s.ListSubmissions(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	if len(subs) > 0 {
+		out := make([]domain.HypothesisRecord, 0, len(subs))
+		for _, r := range subs {
+			payload := r.PayloadJSON
+			if !r.Revealed {
+				payload = ""
+			}
+			out = append(out, domain.HypothesisRecord{
+				ID:               r.ID,
+				TaskID:           r.TaskID,
+				Attempt:          r.Attempt,
+				AgentRole:        r.AgentRole,
+				ProviderID:       r.ProviderID,
+				Round:            r.Round,
+				BaselineCommit:   r.BaselineCommit,
+				CommitmentSHA256: r.CanonicalSHA256,
+				PayloadJSON:      payload,
+				Revealed:         r.Revealed,
+				LeaseToken:       r.LeaseToken,
+				CreatedAt:        r.CreatedAt,
+				RevealedAt:       r.RevealedAt,
+			})
+		}
+		return out, nil
+	}
 	rows, err := s.db.QueryContext(
 		ctx,
 		`SELECT id, task_id, agent_role, round, commitment_sha256, payload_json, revealed, created_at, revealed_at
@@ -1362,7 +1416,7 @@ func (s *SQLiteStore) LatestCheckpoint(ctx context.Context, taskID string) (*dom
 	return &cp, nil
 }
 
-// CreateApproval records a pending approval gate request.
+// CreateApproval records a pending approval gate request bound to commit, artifact, plan, and lease token.
 func (s *SQLiteStore) CreateApproval(ctx context.Context, rec domain.ApprovalRecord) (domain.ApprovalRecord, error) {
 	if rec.ID == "" {
 		rec.ID = "appr-" + uuid.NewString()[:8]
@@ -1373,9 +1427,10 @@ func (s *SQLiteStore) CreateApproval(ctx context.Context, rec domain.ApprovalRec
 	rec.CreatedAt = s.now()
 	_, err := s.db.ExecContext(
 		ctx,
-		`INSERT INTO approvals (id, task_id, gate_type, status, requested_by, decided_by, reason, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		rec.ID, rec.TaskID, rec.GateType, string(rec.Status), rec.RequestedBy, rec.DecidedBy, rec.Reason, formatTime(rec.CreatedAt),
+		`INSERT INTO approvals (id, task_id, gate_type, status, baseline_commit, artifact_hash, plan_hash, lease_token, requested_by, decided_by, reason, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.ID, rec.TaskID, rec.GateType, string(rec.Status), rec.BaselineCommit, rec.ArtifactHash, rec.PlanHash, rec.LeaseToken,
+		rec.RequestedBy, rec.DecidedBy, rec.Reason, formatTime(rec.CreatedAt),
 	)
 	if err != nil {
 		return domain.ApprovalRecord{}, err
@@ -1396,10 +1451,10 @@ func (s *SQLiteStore) ResolveApproval(ctx context.Context, taskID string, status
 	var createdStr string
 	err = tx.QueryRowContext(
 		ctx,
-		`SELECT id, task_id, gate_type, status, requested_by, created_at
+		`SELECT id, task_id, gate_type, status, baseline_commit, artifact_hash, plan_hash, lease_token, requested_by, created_at
 		 FROM approvals WHERE task_id = ? AND status = ? ORDER BY created_at DESC LIMIT 1`,
 		taskID, string(domain.ApprovalPending),
-	).Scan(&rec.ID, &rec.TaskID, &rec.GateType, &rec.Status, &rec.RequestedBy, &createdStr)
+	).Scan(&rec.ID, &rec.TaskID, &rec.GateType, &rec.Status, &rec.BaselineCommit, &rec.ArtifactHash, &rec.PlanHash, &rec.LeaseToken, &rec.RequestedBy, &createdStr)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.ApprovalRecord{}, ErrNotFound
@@ -1429,7 +1484,7 @@ func (s *SQLiteStore) ResolveApproval(ctx context.Context, taskID string, status
 func (s *SQLiteStore) ListApprovals(ctx context.Context, taskID string) ([]domain.ApprovalRecord, error) {
 	rows, err := s.db.QueryContext(
 		ctx,
-		`SELECT id, task_id, gate_type, status, requested_by, decided_by, reason, created_at, decided_at
+		`SELECT id, task_id, gate_type, status, baseline_commit, artifact_hash, plan_hash, lease_token, requested_by, decided_by, reason, created_at, decided_at
 		 FROM approvals WHERE task_id = ? ORDER BY created_at DESC`,
 		taskID,
 	)
@@ -1443,7 +1498,11 @@ func (s *SQLiteStore) ListApprovals(ctx context.Context, taskID string) ([]domai
 		var rec domain.ApprovalRecord
 		var createdStr string
 		var decidedStr sql.NullString
-		if err := rows.Scan(&rec.ID, &rec.TaskID, &rec.GateType, &rec.Status, &rec.RequestedBy, &rec.DecidedBy, &rec.Reason, &createdStr, &decidedStr); err != nil {
+		if err := rows.Scan(
+			&rec.ID, &rec.TaskID, &rec.GateType, &rec.Status,
+			&rec.BaselineCommit, &rec.ArtifactHash, &rec.PlanHash, &rec.LeaseToken,
+			&rec.RequestedBy, &rec.DecidedBy, &rec.Reason, &createdStr, &decidedStr,
+		); err != nil {
 			return nil, err
 		}
 		rec.CreatedAt, _ = parseTime(createdStr)

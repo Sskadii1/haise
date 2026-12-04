@@ -1,9 +1,27 @@
 # HAISE V9 Project Memory & Milestone Log
 
 ## Current Status Summary
-- **Active Branch:** `feat/haise-p0-p1-mvp` (`main` untouched at `c7e84a2`)
-- **Completed Phases:** **P0** (Upstream & Environment Audit), **P1** (Minimal Working Runtime MVP)
-- **Next Recommended Phase:** **P2** (Dual-Sublead Cross-Provider Debate Loop)
+- **Active Branch:** `feat/haise-p2-dual-sublead` (branched from P1 checkpoint `feat/haise-p0-p1-mvp` @ `6bcfbb4`; Draft PR #1 open at `https://github.com/Sskadii1/haise/pull/1`; `main` untouched at `c7e84a2`)
+- **Completed Phases:** **P0** (Upstream & Environment Audit), **P1** (Minimal Working Runtime MVP + P1 Hardening), **P2** (`P2_CONDITIONAL_PASS`: `P2_MOCK_VALIDATED` + `P2_BLOCKED` for live `codex`/`agy` CLIs on `devbox`)
+- **Next Recommended Phase:** **P3** (Elastic Worker Pool 1–4 + Sandbox Runner) + Live-CLI P2 Validation on Node B / Node C
+
+---
+
+## Milestone Record — Phase P2 & P1 Hardening (Completed 2026-12-04)
+
+### 1. What Was Hardened & Implemented
+- **Mandatory App-Layer Auth & 0600 Token Provisioning (`internal/policy`, `internal/api`, `cmd/haise`):** `ValidateServerBind` requires non-empty `authToken` on all bind addresses including loopback; `withAuth` fails closed (`401`) if empty; `haise serve` auto-generates `<dataDir>/auth.token` (`0600`) without printing secrets; CLI client commands auto-load `--data-dir` token and parse flags before or after `<task-id>` (`parseTaskIDAndFlags`).
+- **Bound Human Approval & Atomic Gate Persistence (`internal/store/sqlite_p2.go`, `internal/controlplane/engine.go`, `internal/api/server.go`):** `AcceptVerificationAndGateFenced` atomically saves ledgers, binds `ApprovalRecord` (`BaselineCommit`, `ArtifactHash`, `PlanHash`, `LeaseToken`), and transitions state; `ApproveTaskBound` rejects mismatched commit/artifact hashes (`ErrApprovalMismatch` -> HTTP `409`).
+- **Expanded Secret Redaction (`internal/redact/redact.go`):** Scrubs 8 credential env keys plus `Bearer ...`, `sk-...`, `gh[pousr]_...`, `github_pat_...`, and `AIza...` across HTTP errors, SSE events, and persisted command/failure excerpts.
+- **Schema v2 & Immutable Blinded Submissions (`internal/store/migrations.go`, `sqlite_p2.go`):** Added `sublead_submissions`, `debate_rounds`, `synthesized_plans`, and `debate_telemetry`; write-once canonical SHA-256 commits (`ErrImmutableSubmission`, `ErrInvalidCommitment`); atomic `RevealRoundFenced` (`ErrBlindedRevealBlocked`); metadata-only `hypothesis.committed` events.
+- **Dual-Sublead Debate & Evidence Grounding (`internal/debate/`):** Versioned `haise.p2.v1` contracts, peer `sublead_a` (`cli-codex` default) vs `sublead_b` (`cli-antigravity` default) in separate read-only detached Git worktrees, deterministic commit/file/symbol/SHA-256 provenance validator (`Provenance != Semantic Proof`), `VerificationRequest` execution at `BaselineCommit`, adaptive `PolicyForTask` (`trivial`, `standard`, `complex`, `high_uncertainty`), anti-false-consensus & DAG cycle-rejecting plan synthesis, and `DebateTelemetry` (`ObservableTokenUsage: "UNKNOWN"` when unavailable).
+- **Dashboard & API Extensions:** `GET /api/v1/tasks/{id}/debate`, `haise task debate`, `--sublead-a-provider`, `--sublead-b-provider`, `--expected-commit`, `--expected-artifact-hash`, and P2 `Subleads` tab UI rendering.
+
+### 2. Observed P2 Test & E2E Results (`devbox`)
+- **`go vet ./... && go test -v -race -timeout 90s -count=1 ./...`:** **PASS** (**48 top-level test functions** across **9 testable packages**, `0` failures, `0` skipped).
+- **`./scripts/verify_p1_e2e.sh`:** **PASS** — `auth.token` `600`, unauth `401`, Idle `VmRSS` `14,200 KiB` (`13.94 MB`), Active `VmRSS` `17,064 KiB` (`16.76 MB`), `AWAITING_APPROVAL` in `664 ms`, SSE replay & restart persistence verified.
+- **`./scripts/verify_p2_e2e.sh`:** **PASS** — `auth.token` `600`, unauth `401`, Idle `VmRSS` `14,180 KiB`, Trivial fast-path (`SKIPPED_TRIVIAL`, `provider_calls=0`), Complex Dual-Sublead (`AWAITING_APPROVAL` in `1,193 ms`, 1 `VerificationRequest` settlement, `rounds=1`, `calls=4`, `tokens=UNKNOWN`, Active `VmRSS` `18,056 KiB`), mismatched commit approval `409` rejection + exact bound approval -> `COMPLETED`, SSE replay & restart persistence verified.
+- **Explicit Classifications:** **`P2_MOCK_VALIDATED`** (control plane, protocol, and mock/test providers), **`P2_BLOCKED`** (live `cli-codex` and `cli-antigravity` execution on `devbox` because `codex`/`agy` binaries are missing), **`P2_CONDITIONAL_PASS`** overall.
 
 ---
 

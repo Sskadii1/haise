@@ -43,6 +43,9 @@ func ValidateServerBind(listenAddr, authToken, nodeRole string) error {
 	if host == "" {
 		return fmt.Errorf("%w: unspecified wildcard bind %q is forbidden", ErrPolicyDenied, listenAddr)
 	}
+	if strings.TrimSpace(authToken) == "" {
+		return fmt.Errorf("%w: non-empty --auth-token is required for all bind addresses (loopback and Tailscale are not substitutes for application authentication)", ErrPolicyDenied)
+	}
 	if strings.EqualFold(host, "localhost") {
 		return nil
 	}
@@ -58,9 +61,6 @@ func ValidateServerBind(listenAddr, authToken, nodeRole string) error {
 		return nil
 	}
 	if tailscalePrefix.Contains(addr) {
-		if strings.TrimSpace(authToken) == "" {
-			return fmt.Errorf("%w: binding Tailscale interface %s requires non-empty --auth-token", ErrPolicyDenied, host)
-		}
 		return nil
 	}
 	return fmt.Errorf("%w: refusing non-loopback non-Tailscale bind address %s", ErrPolicyDenied, host)
