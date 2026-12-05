@@ -1,7 +1,7 @@
 # HAISE V9 Project Memory & Milestone Log
 
 ## Current Status Summary
-- **Active Branch:** `feat/haise-p3-elastic-workers` (Checkpoint 3 `c2b2f996d03f4d20f1be90334263d8f429130c9d`, stacked on `feat/haise-p25-execution-hardening` @ `3a9c2d72b1562326be8cca70c46bfc1f09295d71`; Draft PRs #1–#3 + Stacked Draft PR #4 open and unmerged; `main` untouched at `c7e84a2270080e8663cc4269876d90dc160f27ab`)
+- **Active Branch:** `feat/haise-p3-elastic-workers` (Checkpoint 3 `c2b2f996d03f4d20f1be90334263d8f429130c9d`, Checkpoint 4 Docs `8ac38a101e24acbddd2bdc88cc0b8ff4283c7181`, stacked on `feat/haise-p25-execution-hardening` @ `3a9c2d72b1562326be8cca70c46bfc1f09295d71`; Draft PRs #1–#3 + Stacked Draft PR #4 [`https://github.com/Sskadii1/haise/pull/4`] open and unmerged; `main` untouched at `c7e84a2270080e8663cc4269876d90dc160f27ab`)
 - **Completed Phases:** **P0** (Upstream & Environment Audit), **P1** (Minimal Working Runtime MVP + Hardening), **P2** (`P2_RECOVERED_REMOTE_VERIFIED` / `P2_CONDITIONAL_PASS`), **P2.5** (`P25_CONDITIONAL_PASS`), **P3** (**`P3_CONDITIONAL_PASS`**: `P3_MOCK_VALIDATED` + `P3_SANDBOX_VALIDATED` [`linux-ns`]; `docker` `SANDBOX_BLOCKER`; live external CLIs `P3_BLOCKED` / `CONFIG_BLOCKER` on `devbox`)
 - **Next Recommended Phase:** **P4** (Distributed Execution over Tailscale) + Live-CLI / Docker Container Validation on Node B / Node C
 

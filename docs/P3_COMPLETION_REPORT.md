@@ -108,7 +108,8 @@ Measured on `devbox` (`2` vCPUs, `7,446 MiB` cgroup limit) across `1 cold + 3 wa
 
 ## 8. Git & Stacked Draft PR Metadata
 
-- **PR #1 (P0–P1):** Draft PR #1 (open, unmerged, base `main`)
-- **PR #2 (P2):** Draft PR #2 (open, unmerged, base `feat/haise-p0-p1-mvp`)
-- **PR #3 (P2.5):** Draft PR #3 (open, unmerged, base `feat/haise-p2-dual-sublead`)
-- **PR #4 (P3):** Stacked Draft PR #4 (pending sync in Step 5, base `feat/haise-p25-execution-hardening`, head `feat/haise-p3-elastic-workers`)
+- **Checkpoint 4 (Documentation Commit):** `8ac38a101e24acbddd2bdc88cc0b8ff4283c7181` (precedes final metadata sync commit)
+- **PR #1 (P0–P1):** Draft PR #1 — `https://github.com/Sskadii1/haise/pull/1` (open, unmerged, base `main`)
+- **PR #2 (P2):** Draft PR #2 — `https://github.com/Sskadii1/haise/pull/2` (open, unmerged, base `feat/haise-p0-p1-mvp`)
+- **PR #3 (P2.5):** Draft PR #3 — `https://github.com/Sskadii1/haise/pull/3` (open, unmerged, base `feat/haise-p2-dual-sublead`)
+- **PR #4 (P3):** Stacked Draft PR #4 — `https://github.com/Sskadii1/haise/pull/4` (open, unmerged, base `feat/haise-p25-execution-hardening`, head `feat/haise-p3-elastic-workers`)
