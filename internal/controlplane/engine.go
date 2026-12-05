@@ -13,6 +13,7 @@ import (
 
 	"github.com/Sskadii1/haise/internal/debate"
 	"github.com/Sskadii1/haise/internal/domain"
+	"github.com/Sskadii1/haise/internal/execsec"
 	"github.com/Sskadii1/haise/internal/mast"
 	"github.com/Sskadii1/haise/internal/policy"
 	"github.com/Sskadii1/haise/internal/provider"
@@ -230,6 +231,31 @@ func (e *Engine) validateSubmitted(ctx context.Context) {
 			continue
 		}
 
+		verifyCmd := strings.TrimSpace(task.VerifyCommand)
+		if verifyCmd == "" {
+			verifyCmd = strings.TrimSpace(proj.VerifyCommand)
+		}
+		if verifyCmd != "" {
+			if _, _, err := execsec.ParseLegacyVerificationCommand(verifyCmd); err != nil {
+				payload, _ := json.Marshal(map[string]any{
+					"reason":  redact.String(err.Error()),
+					"backend": "policy_denied",
+				})
+				_, _ = e.store.AppendEvent(ctx, domain.Event{
+					TaskID:      task.ID,
+					ProjectID:   task.ProjectID,
+					Type:        "execution.policy_denied",
+					Actor:       "exec_policy",
+					PayloadJSON: string(payload),
+				})
+				_, _ = e.store.TransitionTaskUnfenced(ctx, task.ID, domain.StateFailed, "policy", "execution policy denied", func(t *domain.Task) {
+					t.MASTFailureCode = execsec.ErrPolicyDenied.Error()
+					t.ErrorMessage = redact.String(err.Error())
+				})
+				continue
+			}
+		}
+
 		baseline, err := provider.ResolveBaselineCommit(ctx, proj.RepoPath)
 		if err != nil {
 			_, _ = e.store.TransitionTaskUnfenced(ctx, task.ID, domain.StateFailed, "control_plane", "baseline resolution failed", func(t *domain.Task) {
@@ -350,10 +376,10 @@ func (e *Engine) runWorkerTask(ctx context.Context, task domain.Task) {
 		return
 	}
 
-	// Renew lease periodically while active.
+	// Renew lease periodically while active; capture immutable lease identifiers by value.
 	hbStop := make(chan struct{})
 	defer close(hbStop)
-	go func() {
+	go func(taskID string, leaseToken int64) {
 		interval := e.cfg.LeaseTTL / 3
 		if interval < 100*time.Millisecond {
 			interval = 100 * time.Millisecond
@@ -367,12 +393,12 @@ func (e *Engine) runWorkerTask(ctx context.Context, task domain.Task) {
 			case <-ctx.Done():
 				return
 			case <-tk.C:
-				if err := e.store.RenewTaskLease(ctx, task.ID, task.LeaseToken, e.cfg.LeaseTTL); errors.Is(err, store.ErrStaleLease) {
+				if err := e.store.RenewTaskLease(ctx, taskID, leaseToken, e.cfg.LeaseTTL); errors.Is(err, store.ErrStaleLease) {
 					return
 				}
 			}
 		}
-	}()
+	}(task.ID, task.LeaseToken)
 
 	tl, pl, err := e.store.GetLedgers(ctx, task.ID)
 	if err != nil {
@@ -383,6 +409,13 @@ func (e *Engine) runWorkerTask(ctx context.Context, task domain.Task) {
 	if task.State == domain.StateAnalyzing {
 		task, err = e.runComplexAnalysisPhase(ctx, proj, task, &tl, &pl)
 		if err != nil {
+			if errors.Is(err, execsec.ErrSandboxBlocker) && !errors.Is(err, store.ErrStaleLease) && !domain.IsTerminal(task.State) {
+				_, _ = e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateFailed, "sandbox", func(t *domain.Task) {
+					t.MASTFailureCode = execsec.ErrSandboxBlocker.Error()
+					t.ErrorMessage = redact.String(err.Error())
+				})
+				return
+			}
 			if ctx.Err() == nil && !errors.Is(err, store.ErrStaleLease) && !domain.IsTerminal(task.State) {
 				e.handleExecutionFailure(ctx, task, &tl, &pl, "complex_analysis", redact.String(err.Error()), "")
 			}
@@ -462,45 +495,173 @@ func (e *Engine) runWorkerTask(ctx context.Context, task domain.Task) {
 		verifyCmd = strings.TrimSpace(proj.VerifyCommand)
 	}
 
+	attempt := task.ReworkCount + task.RetryCount + 1
 	var ev domain.EvidenceRecord
 	if verifyCmd != "" {
-		res, runErr := e.compute.RunCommand(ctx, provider.ExecSpec{
-			WorkDir: ws.Path,
-			Command: verifyCmd,
-			Timeout: time.Duration(task.BudgetSeconds) * time.Second,
+		op, opArgs, parseErr := execsec.ParseLegacyVerificationCommand(verifyCmd)
+		if parseErr != nil {
+			ev = domain.EvidenceRecord{
+				TaskID:           task.ID,
+				Attempt:          attempt,
+				LeaseToken:       task.LeaseToken,
+				PlanHash:         task.SynthesizedPlanHash,
+				ExecutionBackend: "policy_denied",
+				Blocked:          true,
+				Step:             "verify",
+				CommitSHA:        headSHA,
+				ArtifactHash:     diffHash,
+				Command:          redact.String(verifyCmd),
+				ExitCode:         -1,
+				StderrExcerpt:    redact.String(parseErr.Error()),
+				Verified:         false,
+			}
+			_, _ = e.store.SaveEvidenceFenced(ctx, task.LeaseToken, ev)
+			payload, _ := json.Marshal(map[string]any{"backend": "policy_denied", "reason": redact.String(parseErr.Error())})
+			_, _ = e.store.AppendEvent(ctx, domain.Event{
+				TaskID:      task.ID,
+				ProjectID:   task.ProjectID,
+				Type:        "execution.blocked",
+				Actor:       "exec_policy",
+				PayloadJSON: string(payload),
+			})
+			_, _ = e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateFailed, "exec_policy", func(t *domain.Task) {
+				t.MASTFailureCode = execsec.ErrPolicyDenied.Error()
+				t.ErrorMessage = redact.String(parseErr.Error())
+			})
+			_ = e.compute.CleanupWorkspace(context.Background(), ws)
+			return
+		}
+
+		res, runErr := e.compute.RunSandboxed(ctx, execsec.ExecutionRequest{
+			Version:           execsec.ContractVersion,
+			OperationID:       op,
+			Args:              opArgs,
+			WorkDir:           ws.Path,
+			WorkspaceRoot:     ws.Path,
+			TrustClass:        execsec.TrustUntrustedRepo,
+			NetworkPolicy:     execsec.NetworkNone,
+			ReadOnlyWorkspace: true,
+			Timeout:           time.Duration(task.BudgetSeconds) * time.Second,
+			AllowNonZero:      true,
 		})
 		if ctx.Err() != nil {
 			_ = e.compute.CleanupWorkspace(context.Background(), ws)
 			return
 		}
-		if runErr != nil {
+
+		isBlocked := errors.Is(runErr, execsec.ErrSandboxBlocker) ||
+			errors.Is(runErr, execsec.ErrPolicyDenied) ||
+			errors.Is(runErr, execsec.ErrPathTraversal) ||
+			(res != nil && res.Blocked)
+		if isBlocked {
+			code := execsec.ErrPolicyDenied.Error()
+			backendStr := "policy_denied"
+			if errors.Is(runErr, execsec.ErrSandboxBlocker) {
+				code = execsec.ErrSandboxBlocker.Error()
+				backendStr = string(execsec.BackendUnavailable)
+			}
+			specHash := ""
+			displayCmd := verifyCmd
+			reason := ""
+			if runErr != nil {
+				reason = runErr.Error()
+			}
+			if res != nil {
+				if res.Backend != "" {
+					backendStr = string(res.Backend)
+				}
+				if res.SpecSHA256 != "" {
+					specHash = res.SpecSHA256
+				}
+				if res.DisplayCommand != "" {
+					displayCmd = res.DisplayCommand
+				}
+				if res.DenialReason != "" && reason == "" {
+					reason = res.DenialReason
+				}
+			}
+			ev = domain.EvidenceRecord{
+				TaskID:           task.ID,
+				Attempt:          attempt,
+				LeaseToken:       task.LeaseToken,
+				PlanHash:         task.SynthesizedPlanHash,
+				OperationID:      string(op),
+				SpecSHA256:       specHash,
+				ExecutionBackend: backendStr,
+				Blocked:          true,
+				Step:             "verify",
+				CommitSHA:        headSHA,
+				ArtifactHash:     diffHash,
+				Command:          redact.String(displayCmd),
+				ExitCode:         -1,
+				StderrExcerpt:    redact.String(reason),
+				Verified:         false,
+			}
+			_, _ = e.store.SaveEvidenceFenced(ctx, task.LeaseToken, ev)
+			payload, _ := json.Marshal(map[string]any{
+				"operation_id": string(op),
+				"spec_sha256":  specHash,
+				"backend":      backendStr,
+				"reason":       redact.String(reason),
+			})
+			_, _ = e.store.AppendEvent(ctx, domain.Event{
+				TaskID:      task.ID,
+				ProjectID:   task.ProjectID,
+				Type:        "execution.blocked",
+				Actor:       "exec_policy",
+				PayloadJSON: string(payload),
+			})
+			_, _ = e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateFailed, "exec_policy", func(t *domain.Task) {
+				t.MASTFailureCode = code
+				t.ErrorMessage = redact.String(reason)
+			})
+			_ = e.compute.CleanupWorkspace(context.Background(), ws)
+			return
+		}
+		if runErr != nil && !errors.Is(runErr, execsec.ErrExecTimeout) && (res == nil || res.ExitCode == -1) {
 			e.handleExecutionFailure(ctx, task, &tl, &pl, "verify", redact.String(runErr.Error()), diffHash)
 			_ = e.compute.CleanupWorkspace(context.Background(), ws)
 			return
 		}
+		if res == nil {
+			e.handleExecutionFailure(ctx, task, &tl, &pl, "verify", "empty sandbox result", diffHash)
+			_ = e.compute.CleanupWorkspace(context.Background(), ws)
+			return
+		}
 		ev = domain.EvidenceRecord{
-			TaskID:        task.ID,
-			Step:          "verify",
-			CommitSHA:     headSHA,
-			ArtifactHash:  diffHash,
-			Command:       verifyCmd,
-			ExitCode:      res.ExitCode,
-			StdoutExcerpt: redact.String(res.Stdout),
-			StderrExcerpt: redact.String(res.Stderr),
-			DurationMs:    res.DurationMs,
-			Verified:      res.ExitCode == 0 && !res.TimedOut,
+			TaskID:           task.ID,
+			Attempt:          attempt,
+			LeaseToken:       task.LeaseToken,
+			PlanHash:         task.SynthesizedPlanHash,
+			OperationID:      string(res.OperationID),
+			SpecSHA256:       res.SpecSHA256,
+			ExecutionBackend: string(res.Backend),
+			Blocked:          false,
+			Step:             "verify",
+			CommitSHA:        headSHA,
+			ArtifactHash:     diffHash,
+			Command:          res.DisplayCommand,
+			ExitCode:         res.ExitCode,
+			StdoutExcerpt:    redact.String(res.Stdout),
+			StderrExcerpt:    redact.String(res.Stderr),
+			DurationMs:       res.Duration.Milliseconds(),
+			Verified:         res.ExitCode == 0 && !res.TimedOut && !res.Blocked,
 		}
 	} else {
 		ev = domain.EvidenceRecord{
-			TaskID:        task.ID,
-			Step:          "verify",
-			CommitSHA:     headSHA,
-			ArtifactHash:  diffHash,
-			Command:       "(none)",
-			ExitCode:      0,
-			StdoutExcerpt: redact.String(turnOut.Summary),
-			DurationMs:    turnOut.DurationMs,
-			Verified:      true,
+			TaskID:           task.ID,
+			Attempt:          attempt,
+			LeaseToken:       task.LeaseToken,
+			PlanHash:         task.SynthesizedPlanHash,
+			ExecutionBackend: "none",
+			Step:             "verify",
+			CommitSHA:        headSHA,
+			ArtifactHash:     diffHash,
+			Command:          "(none)",
+			ExitCode:         0,
+			StdoutExcerpt:    redact.String(turnOut.Summary),
+			DurationMs:       turnOut.DurationMs,
+			Verified:         true,
 		}
 	}
 

@@ -113,7 +113,9 @@ type VerificationRequest struct {
 	RequestID       string           `json:"request_id"`
 	RequestedBy     domain.AgentRole `json:"requested_by"`
 	TargetClaimID   string           `json:"target_claim_id"`
-	Command         string           `json:"command"`
+	OperationID     string           `json:"operation_id,omitempty"`
+	Args            []string         `json:"args,omitempty"`
+	Command         string           `json:"command,omitempty"`
 	ExpectedOutcome string           `json:"expected_outcome"` // exit_zero | exit_nonzero
 	Rationale       string           `json:"rationale"`
 }

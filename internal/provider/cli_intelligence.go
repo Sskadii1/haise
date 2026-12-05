@@ -154,18 +154,18 @@ func (c *CLIIntelligenceProvider) ExecuteTurn(ctx context.Context, input TurnInp
 		prompt += "\n\nRespond ONLY with a single JSON object conforming to schema version haise.p2.v1 EngineeringHypothesis. Do not modify repository files."
 	}
 
-	quotedPrompt := "'" + strings.ReplaceAll(prompt, "'", `'\''`) + "'"
 	args := append([]string{}, c.profile.WriteArgs...)
 	if input.ReadOnly {
 		args = append([]string{}, c.profile.ReadOnlyArgs...)
 	}
-	args = append(args, quotedPrompt)
-	cmdLine := bin + " " + strings.Join(args, " ")
+	args = append(args, prompt)
 
-	res, err := c.compute.RunCommand(ctx, ExecSpec{
-		WorkDir: input.WorkspacePath,
-		Command: cmdLine,
-		Timeout: 10 * time.Minute,
+	res, err := c.compute.RunProviderProcess(ctx, ProviderProcessSpec{
+		ProviderID: c.profile.ID,
+		WorkDir:    input.WorkspacePath,
+		Binary:     bin,
+		Argv:       args,
+		Timeout:    10 * time.Minute,
 	})
 	if err != nil {
 		return nil, err

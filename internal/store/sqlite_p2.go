@@ -545,17 +545,24 @@ func (s *SQLiteStore) ApproveTaskBound(ctx context.Context, taskID, expectedBase
 		return domain.Task{}, fmt.Errorf("%w: expected artifact hash %s != bound approval artifact %s", ErrApprovalMismatch, expectedArtifactHash, appr.ArtifactHash)
 	}
 
-	// Verify latest recorded evidence matches the bound artifact hash when present.
+	if appr.PlanHash != "" && t.SynthesizedPlanHash != "" && appr.PlanHash != t.SynthesizedPlanHash {
+		return domain.Task{}, fmt.Errorf("%w: approval plan hash %s != task plan hash %s", ErrApprovalMismatch, appr.PlanHash, t.SynthesizedPlanHash)
+	}
+
+	// Verify latest recorded evidence is unblocked, passing, and matches bound artifact and plan hashes when present.
 	if appr.ArtifactHash != "" {
-		var latestEvHash string
-		var verifiedInt int
+		var latestEvHash, latestPlanHash string
+		var verifiedInt, blockedInt int
 		evErr := tx.QueryRowContext(
 			ctx,
-			`SELECT artifact_hash, verified FROM evidence WHERE task_id = ? ORDER BY created_at DESC LIMIT 1`,
+			`SELECT artifact_hash, verified, blocked, plan_hash FROM evidence WHERE task_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`,
 			taskID,
-		).Scan(&latestEvHash, &verifiedInt)
-		if evErr != nil || verifiedInt == 0 || latestEvHash != appr.ArtifactHash {
+		).Scan(&latestEvHash, &verifiedInt, &blockedInt, &latestPlanHash)
+		if evErr != nil || blockedInt != 0 || verifiedInt == 0 || latestEvHash != appr.ArtifactHash {
 			return domain.Task{}, fmt.Errorf("%w: bound artifact hash %s is not corroborated by latest passing verification evidence", ErrApprovalMismatch, appr.ArtifactHash)
+		}
+		if appr.PlanHash != "" && latestPlanHash != "" && latestPlanHash != appr.PlanHash {
+			return domain.Task{}, fmt.Errorf("%w: latest evidence plan hash %s != approval plan hash %s", ErrApprovalMismatch, latestPlanHash, appr.PlanHash)
 		}
 	}
 

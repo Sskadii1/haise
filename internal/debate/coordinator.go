@@ -7,13 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Sskadii1/haise/internal/domain"
+	"github.com/Sskadii1/haise/internal/execsec"
 	"github.com/Sskadii1/haise/internal/provider"
 	"github.com/Sskadii1/haise/internal/redact"
 	"github.com/Sskadii1/haise/internal/store"
@@ -614,8 +614,13 @@ func (c *Coordinator) runTargetedVerifications(
 			continue
 		}
 		for _, req := range s.VerificationRequests {
-			key := req.TargetClaimID + "::" + strings.TrimSpace(req.Command)
-			if strings.TrimSpace(req.Command) == "" || seenCmd[key] {
+			trimmedCmd := strings.TrimSpace(req.Command)
+			trimmedOp := strings.TrimSpace(req.OperationID)
+			if trimmedOp == "" && trimmedCmd == "" {
+				continue
+			}
+			key := req.TargetClaimID + "::" + trimmedOp + "::" + strings.Join(req.Args, "\x1f") + "::" + trimmedCmd
+			if seenCmd[key] {
 				continue
 			}
 			seenCmd[key] = true
@@ -643,48 +648,221 @@ func (c *Coordinator) runTargetedVerifications(
 	var records []domain.EvidenceRecord
 	outcomes := make(map[string]VerificationOutcome)
 
-	for _, req := range requests {
-		res, err := c.compute.RunCommand(ctx, provider.ExecSpec{
-			WorkDir: ws.Path,
-			Command: req.Command,
-			Timeout: 30 * time.Second,
-		})
-		if err != nil {
-			return records, outcomes, err
+	for idx, req := range requests {
+		reqID := strings.TrimSpace(req.RequestID)
+		if reqID == "" {
+			reqID = fmt.Sprintf("req-%d", idx)
 		}
 
-		sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%s|%s", req.Command, res.ExitCode, res.Stdout, res.Stderr)))
+		var op execsec.OperationID
+		var opArgs []string
+		var parseErr error
+		if strings.TrimSpace(req.OperationID) != "" {
+			op = execsec.OperationID(strings.TrimSpace(req.OperationID))
+			opArgs = append([]string{}, req.Args...)
+		} else {
+			op, opArgs, parseErr = execsec.ParseLegacyVerificationCommand(req.Command)
+		}
+
+		if parseErr != nil {
+			rawDisplay := strings.TrimSpace(req.Command)
+			sum := sha256.Sum256([]byte(fmt.Sprintf("%s|blocked|%s", rawDisplay, parseErr.Error())))
+			artHash := hex.EncodeToString(sum[:])
+
+			ev, saveErr := c.store.SaveEvidenceFenced(ctx, task.LeaseToken, domain.EvidenceRecord{
+				TaskID:           task.ID,
+				Attempt:          attempt,
+				LeaseToken:       task.LeaseToken,
+				OperationID:      string(op),
+				ExecutionBackend: "policy_denied",
+				Blocked:          true,
+				Step:             fmt.Sprintf("debate_verify_r%d", round),
+				CommitSHA:        task.BaselineCommit,
+				ArtifactHash:     artHash,
+				Command:          redact.String(rawDisplay),
+				ExitCode:         -1,
+				StderrExcerpt:    redact.String(parseErr.Error()),
+				Verified:         false,
+			})
+			if saveErr != nil {
+				return records, outcomes, saveErr
+			}
+			payload, _ := json.Marshal(map[string]any{
+				"attempt":    attempt,
+				"round":      round,
+				"request_id": reqID,
+				"reason":     redact.String(parseErr.Error()),
+				"backend":    "policy_denied",
+			})
+			_, _ = c.store.AppendEvent(ctx, domain.Event{
+				TaskID:      task.ID,
+				ProjectID:   task.ProjectID,
+				Type:        "execution.blocked",
+				Actor:       "exec_policy",
+				PayloadJSON: string(payload),
+			})
+			records = append(records, ev)
+			outcomes[reqID] = VerificationOutcome{
+				RequestID:       reqID,
+				TargetClaimID:   req.TargetClaimID,
+				EvidenceID:      ev.ID,
+				MatchedExpected: false,
+				Blocked:         true,
+			}
+			continue
+		}
+
+		res, runErr := c.compute.RunSandboxed(ctx, execsec.ExecutionRequest{
+			Version:           execsec.ContractVersion,
+			OperationID:       op,
+			Args:              opArgs,
+			WorkDir:           ws.Path,
+			WorkspaceRoot:     ws.Path,
+			TrustClass:        execsec.TrustUntrustedModel,
+			NetworkPolicy:     execsec.NetworkNone,
+			ReadOnlyWorkspace: true,
+			Timeout:           30 * time.Second,
+			AllowNonZero:      true,
+		})
+
+		isBlocked := errors.Is(runErr, execsec.ErrPolicyDenied) ||
+			errors.Is(runErr, execsec.ErrPathTraversal) ||
+			errors.Is(runErr, execsec.ErrSandboxBlocker) ||
+			(res != nil && res.Blocked)
+
+		if isBlocked {
+			backendStr := "policy_denied"
+			if errors.Is(runErr, execsec.ErrSandboxBlocker) {
+				backendStr = string(execsec.BackendUnavailable)
+			}
+			specHash := ""
+			displayCmd := strings.TrimSpace(req.Command)
+			if displayCmd == "" {
+				displayCmd = string(op)
+			}
+			reason := ""
+			if runErr != nil {
+				reason = runErr.Error()
+			}
+			if res != nil {
+				if res.Backend != "" {
+					backendStr = string(res.Backend)
+				}
+				if res.SpecSHA256 != "" {
+					specHash = res.SpecSHA256
+				}
+				if res.DisplayCommand != "" {
+					displayCmd = res.DisplayCommand
+				}
+				if res.DenialReason != "" && reason == "" {
+					reason = res.DenialReason
+				}
+			}
+
+			sum := sha256.Sum256([]byte(fmt.Sprintf("%s|blocked|%s|%s", displayCmd, specHash, reason)))
+			artHash := hex.EncodeToString(sum[:])
+
+			ev, saveErr := c.store.SaveEvidenceFenced(ctx, task.LeaseToken, domain.EvidenceRecord{
+				TaskID:           task.ID,
+				Attempt:          attempt,
+				LeaseToken:       task.LeaseToken,
+				OperationID:      string(op),
+				SpecSHA256:       specHash,
+				ExecutionBackend: backendStr,
+				Blocked:          true,
+				Step:             fmt.Sprintf("debate_verify_r%d", round),
+				CommitSHA:        task.BaselineCommit,
+				ArtifactHash:     artHash,
+				Command:          redact.String(displayCmd),
+				ExitCode:         -1,
+				StderrExcerpt:    redact.String(reason),
+				Verified:         false,
+			})
+			if saveErr != nil {
+				return records, outcomes, saveErr
+			}
+			payload, _ := json.Marshal(map[string]any{
+				"attempt":      attempt,
+				"round":        round,
+				"request_id":   reqID,
+				"operation_id": string(op),
+				"spec_sha256":  specHash,
+				"backend":      backendStr,
+				"reason":       redact.String(reason),
+			})
+			_, _ = c.store.AppendEvent(ctx, domain.Event{
+				TaskID:      task.ID,
+				ProjectID:   task.ProjectID,
+				Type:        "execution.blocked",
+				Actor:       "exec_policy",
+				PayloadJSON: string(payload),
+			})
+			records = append(records, ev)
+			outcomes[reqID] = VerificationOutcome{
+				RequestID:       reqID,
+				TargetClaimID:   req.TargetClaimID,
+				EvidenceID:      ev.ID,
+				MatchedExpected: false,
+				Blocked:         true,
+			}
+			if errors.Is(runErr, execsec.ErrSandboxBlocker) {
+				return records, outcomes, runErr
+			}
+			continue
+		}
+
+		if runErr != nil && res == nil {
+			return records, outcomes, runErr
+		}
+		if res == nil {
+			return records, outcomes, errors.New("sandbox execution returned empty result")
+		}
+
+		displayCmd := res.DisplayCommand
+		if displayCmd == "" {
+			displayCmd = strings.TrimSpace(req.Command)
+		}
+		sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%d|%s|%s", displayCmd, res.SpecSHA256, res.ExitCode, res.Stdout, res.Stderr)))
 		artHash := hex.EncodeToString(sum[:])
 
 		matched := false
-		switch strings.ToLower(strings.TrimSpace(req.ExpectedOutcome)) {
-		case "exit_nonzero":
-			matched = res.ExitCode != 0 && !res.TimedOut
-		default: // exit_zero
-			matched = res.ExitCode == 0 && !res.TimedOut
+		if !res.Blocked && !res.TimedOut {
+			switch strings.ToLower(strings.TrimSpace(req.ExpectedOutcome)) {
+			case "exit_nonzero":
+				matched = res.ExitCode != 0
+			default: // exit_zero
+				matched = res.ExitCode == 0
+			}
 		}
 
 		ev, saveErr := c.store.SaveEvidenceFenced(ctx, task.LeaseToken, domain.EvidenceRecord{
-			TaskID:        task.ID,
-			Step:          fmt.Sprintf("debate_verify_r%d", round),
-			CommitSHA:     task.BaselineCommit,
-			ArtifactHash:  artHash,
-			Command:       req.Command,
-			ExitCode:      res.ExitCode,
-			StdoutExcerpt: redact.String(res.Stdout),
-			StderrExcerpt: redact.String(res.Stderr),
-			DurationMs:    res.DurationMs,
-			Verified:      matched,
+			TaskID:           task.ID,
+			Attempt:          attempt,
+			LeaseToken:       task.LeaseToken,
+			OperationID:      string(res.OperationID),
+			SpecSHA256:       res.SpecSHA256,
+			ExecutionBackend: string(res.Backend),
+			Blocked:          false,
+			Step:             fmt.Sprintf("debate_verify_r%d", round),
+			CommitSHA:        task.BaselineCommit,
+			ArtifactHash:     artHash,
+			Command:          displayCmd,
+			ExitCode:         res.ExitCode,
+			StdoutExcerpt:    redact.String(res.Stdout),
+			StderrExcerpt:    redact.String(res.Stderr),
+			DurationMs:       res.Duration.Milliseconds(),
+			Verified:         matched,
 		})
 		if saveErr != nil {
 			return records, outcomes, saveErr
 		}
 		records = append(records, ev)
-		outcomes[req.RequestID] = VerificationOutcome{
-			RequestID:       req.RequestID,
+		outcomes[reqID] = VerificationOutcome{
+			RequestID:       reqID,
 			TargetClaimID:   req.TargetClaimID,
 			EvidenceID:      ev.ID,
 			MatchedExpected: matched,
+			Blocked:         false,
 		}
 	}
 
@@ -692,7 +870,7 @@ func (c *Coordinator) runTargetedVerifications(
 }
 
 func (c *Coordinator) buildCompactRepoContext(ctx context.Context, repoPath, baselineCommit string) string {
-	out, err := exec.CommandContext(ctx, "git", "-C", repoPath, "ls-tree", "-r", "--name-only", baselineCommit).Output()
+	out, err := provider.NewHardenedGitCmd(ctx, repoPath, "ls-tree", "-r", "--name-only", baselineCommit).Output()
 	var files []string
 	if err == nil {
 		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
@@ -710,7 +888,7 @@ func (c *Coordinator) buildCompactRepoContext(ctx context.Context, repoPath, bas
 		if totalBytes >= 12*1024 {
 			break
 		}
-		data, err := exec.CommandContext(ctx, "git", "-C", repoPath, "show", baselineCommit+":"+candidate).Output()
+		data, err := provider.NewHardenedGitCmd(ctx, repoPath, "show", baselineCommit+":"+candidate).Output()
 		if err == nil {
 			s := string(data)
 			if len(s) > 4096 {

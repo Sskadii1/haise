@@ -162,18 +162,25 @@ CREATE TABLE IF NOT EXISTS debate_telemetry (
 );
 
 CREATE TABLE IF NOT EXISTS evidence (
-	id             TEXT PRIMARY KEY,
-	task_id        TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-	step           TEXT NOT NULL,
-	commit_sha     TEXT NOT NULL,
-	artifact_hash  TEXT NOT NULL,
-	command        TEXT NOT NULL,
-	exit_code      INTEGER NOT NULL,
-	stdout_excerpt TEXT NOT NULL,
-	stderr_excerpt TEXT NOT NULL,
-	duration_ms    INTEGER NOT NULL,
-	verified       INTEGER NOT NULL,
-	created_at     TEXT NOT NULL
+	id                TEXT PRIMARY KEY,
+	task_id           TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+	attempt           INTEGER NOT NULL DEFAULT 0,
+	lease_token       INTEGER NOT NULL DEFAULT 0,
+	plan_hash         TEXT NOT NULL DEFAULT '',
+	operation_id      TEXT NOT NULL DEFAULT '',
+	spec_sha256       TEXT NOT NULL DEFAULT '',
+	execution_backend TEXT NOT NULL DEFAULT '',
+	blocked           INTEGER NOT NULL DEFAULT 0,
+	step              TEXT NOT NULL,
+	commit_sha        TEXT NOT NULL,
+	artifact_hash     TEXT NOT NULL,
+	command           TEXT NOT NULL,
+	exit_code         INTEGER NOT NULL,
+	stdout_excerpt    TEXT NOT NULL,
+	stderr_excerpt    TEXT NOT NULL,
+	duration_ms       INTEGER NOT NULL,
+	verified          INTEGER NOT NULL,
+	created_at        TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_evidence_task ON evidence(task_id, created_at ASC);
@@ -275,6 +282,26 @@ func migrateV2(db *sql.DB) error {
 	}
 
 	_, err := db.Exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '2')`)
+	return err
+}
+
+func migrateV3(db *sql.DB) error {
+	evidenceCols := []struct {
+		name string
+		ddl  string
+	}{
+		{"attempt", `ALTER TABLE evidence ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0`},
+		{"lease_token", `ALTER TABLE evidence ADD COLUMN lease_token INTEGER NOT NULL DEFAULT 0`},
+		{"plan_hash", `ALTER TABLE evidence ADD COLUMN plan_hash TEXT NOT NULL DEFAULT ''`},
+		{"operation_id", `ALTER TABLE evidence ADD COLUMN operation_id TEXT NOT NULL DEFAULT ''`},
+		{"spec_sha256", `ALTER TABLE evidence ADD COLUMN spec_sha256 TEXT NOT NULL DEFAULT ''`},
+		{"execution_backend", `ALTER TABLE evidence ADD COLUMN execution_backend TEXT NOT NULL DEFAULT ''`},
+		{"blocked", `ALTER TABLE evidence ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0`},
+	}
+	if err := ensureColumns(db, "evidence", evidenceCols); err != nil {
+		return err
+	}
+	_, err := db.Exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '3')`)
 	return err
 }
 

@@ -1,9 +1,29 @@
 # HAISE V9 Project Memory & Milestone Log
 
 ## Current Status Summary
-- **Active Branch:** `feat/haise-p2-dual-sublead` (branched from P1 checkpoint `feat/haise-p0-p1-mvp` @ `6bcfbb4`; Draft PR #1 open at `https://github.com/Sskadii1/haise/pull/1`; Stacked Draft PR #2 open at `https://github.com/Sskadii1/haise/pull/2`; `main` untouched at `c7e84a2270080e8663cc4269876d90dc160f27ab`)
-- **Completed Phases:** **P0** (Upstream & Environment Audit), **P1** (Minimal Working Runtime MVP + P1 Hardening), **P2** (**`P2_RECOVERED_REMOTE_VERIFIED`** / `P2_MOCK_VALIDATED`; live `codex`/`agy` CLIs `CONFIG_BLOCKER` on `devbox`)
-- **Next Recommended Phase:** **P3** (Elastic Worker Pool 1–4 + Sandbox Runner, including restricting `VerificationRequest` execution from `sh -lc` to allowlisted no-shell invocations) + Live-CLI P2 Validation on Node B / Node C
+- **Active Branch:** `feat/haise-p25-execution-hardening` (implementation commit `0dd5b51a591dda80af508b60497226ea452dfa82`, stacked on P2 checkpoint `feat/haise-p2-dual-sublead` @ `f56dbb1`; Draft PR #1, Stacked Draft PR #2, and Stacked Draft PR #3 [`https://github.com/Sskadii1/haise/pull/3`] open and unmerged; `main` untouched at `c7e84a2270080e8663cc4269876d90dc160f27ab`)
+- **Completed Phases:** **P0** (Upstream & Environment Audit), **P1** (Minimal Working Runtime MVP + Hardening), **P2** (`P2_RECOVERED_REMOTE_VERIFIED` / `P2_CONDITIONAL_PASS`), **P2.5** (**`P25_CONDITIONAL_PASS`**: `P25_SECURITY_MOCK_VALIDATED` + `P25_SANDBOX_VALIDATED` for `linux-ns`; `docker` `SANDBOX_BLOCKER` [no local image]; live CLIs `P25_BLOCKED` / `CONFIG_BLOCKER` on `devbox`)
+- **Next Recommended Phase:** **P3** (Resource-Aware Elastic Worker Pool 1–4 over `SynthesizedEngineeringPlan`) + Live-CLI / Docker Sandbox Validation on Node B / Node C
+
+---
+
+## Milestone Record — Phase P2.5 Execution Security Hardening (`2026-12-05`)
+
+### 1. What Was Hardened & Implemented
+- **Execution Policy & Sandbox Package (`internal/execsec/`, contract `haise.exec.v1`):** Allowlisted versioned operations (`go.test`, `go.vet`, `go.build`, `python.pytest`, `rust.cargo_test`, `node.test`, `fs.file_exists`, fixture-only `fixture.exec`), banned dangerous toolchain flags, metacharacter-rejecting legacy parser (`ParseLegacyVerificationCommand`), canonical `SpecSHA256`, symlink-aware workspace path/subpath traversal checks (`ValidateWorkspacePath`/`ValidateWorkspaceSubpath`), secret-free `BuildSanitizedEnv`, and per-provider credential scoping (`BuildProviderEnv`).
+- **Fail-Closed Sandbox Backends (`internal/execsec/`):**
+  - `LinuxNamespaceBackend` (`linux-ns`): Compile-time static `linuxSandboxBootstrap` receiving dynamic values via positional `argv`, `unshare --mount --uts --ipc --net --pid --fork --map-root-user`, read-only toolchain mounts (excluding `/opt/antigravity`, `/home`, `/etc/passwd`, `/var/run/docker.sock`), `pivot_root`, `tmpfs` `/tmp`, nested `uid=65534` + `setpriv --no-new-privs` + `prlimit`, user-private `0700` Go stdlib cache (`~/.cache/haise/go-stdcache-v2-<hash>`) with cross-process `syscall.Flock` + `overlayfs` `/tmp/gocache`, live `Probe()`, and `-pgid` `SIGKILL` cleanup.
+  - `DockerSandboxBackend` (`docker`): Fail-closed `SANDBOX_BLOCKER` when `HAISE_SANDBOX_DOCKER_IMAGE` is unset or image missing locally.
+  - `AutoSelectBackend`: Selects `docker` -> `linux-ns` -> fail-closed `UnavailableBackend` (`ErrSandboxBlocker`), never falling back to unsandboxed host execution.
+- **Execution Surface Eliminations (`internal/provider/`, `internal/debate/`, `internal/controlplane/`, `cmd/haise/`):** Eliminated all `sh -lc` execution paths (`local_compute.go`, `cli_intelligence.go`, `debate/coordinator.go`, `controlplane/engine.go`), migrated `cli_intelligence.go` to direct `exec.Command` argv (`RunProviderProcess`), added `NewHardenedGitCmd` across internal `git` calls, prevented symlink escapes in `MockIntelligenceProvider`, added `EXEC_POLICY_DENIED` early submission rejection, surfaced sandboxes in `haise doctor` (`0.2.5-p25`), and fixed a pre-existing P1/P2 data race in `runWorkerTask` heartbeat closure (`task.ID`/`task.LeaseToken` passed by value).
+- **Schema v3 Evidence Integrity (`internal/domain/`, `internal/store/`):** `migrateV3` adds `attempt`, `lease_token`, `plan_hash`, `operation_id`, `spec_sha256`, `execution_backend`, and `blocked`; `SaveEvidenceFenced` rejects `Blocked && Verified` (`ErrInvalidEvidence`); `ApproveTaskBound` enforces `blocked = 0 AND verified = 1` + `plan_hash` match on latest evidence.
+
+### 2. Observed P2.5 Verification (`2026-12-05`)
+- **Cold-Cache `go vet ./... && go test -v -race -timeout 300s -count=1 ./...`:** **PASS** (`0` warnings, **69 top-level test functions** across **10 testable packages**, `0` failures, `0` skipped, `0` races — including `14` in `internal/execsec` and `6` `TestP25*` scenarios in `internal/controlplane`).
+- **`./scripts/verify_p1_e2e.sh`:** **PASS** (`bin/haise` `18M`, Idle `14,464 KiB` / `14.19 MB`, Active `20,320 KiB` / `19.86 MB`, `AWAITING_APPROVAL` in `24,141 ms` [first cold `go1.24.3` cache warm], `verify` `647 ms`, SSE & restart `COMPLETED`).
+- **`./scripts/verify_p2_e2e.sh`:** **PASS** (Idle `14,372 KiB`, Active `18,540 KiB`, `SKIPPED_TRIVIAL`, complex debate `AWAITING_APPROVAL` in `2,377 ms`, `calls=4`, `verifications=1`, bound approval `COMPLETED`).
+- **`./scripts/verify_p25_security.sh`:** **PASS** (Idle `14,384 KiB`, Active `17,532 KiB`, PeakTreeRSS `18,172 KiB`, `linux-ns=READY`, `docker=SANDBOX_BLOCKER`, unsafe `verify_command` -> `FAILED` + `EXEC_POLICY_DENIED`, malicious debate `VerificationRequest` -> `policy_denied`, safe `go test` -> `linux-ns` `verified=true`, bound approval -> `COMPLETED`).
+- **Explicit Classifications:** `P25_SECURITY_MOCK_VALIDATED` + `P25_SANDBOX_VALIDATED` (`linux-ns`) + `SANDBOX_BLOCKER` (`docker` unconfigured) + `P25_BLOCKED` (live CLIs `CONFIG_BLOCKER` on `devbox`) -> **`P25_CONDITIONAL_PASS`**.
 
 ---
 

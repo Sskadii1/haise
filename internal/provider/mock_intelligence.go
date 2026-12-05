@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/Sskadii1/haise/internal/execsec"
 )
 
 // MockFileEdit defines a deterministic file edit payload for MockIntelligenceProvider.
@@ -101,15 +103,17 @@ func (m *MockIntelligenceProvider) ExecuteTurn(ctx context.Context, input TurnIn
 				Content: fmt.Sprintf("# %s\n\nTask ID: %s\nRole: %s\nBaseline: %s\nDescription: %s\n", input.Title, input.TaskID, input.AgentRole, input.BaselineSHA, input.Description),
 			}}
 		}
-		cleanRoot := filepath.Clean(input.WorkspacePath)
+		canonRoot, _, _, err := execsec.ValidateWorkspacePath(input.WorkspacePath, input.WorkspacePath)
+		if err != nil {
+			return nil, fmt.Errorf("mock workspace validation failed: %w", err)
+		}
 		for _, edit := range edits {
 			if edit.Path == "" {
 				continue
 			}
-			target := filepath.Clean(filepath.Join(cleanRoot, edit.Path))
-			rel, err := filepath.Rel(cleanRoot, target)
-			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(edit.Path) {
-				return nil, fmt.Errorf("mock edit path %q escapes isolated workspace %q", edit.Path, cleanRoot)
+			target, relClean, err := execsec.ValidateWorkspaceSubpath(canonRoot, edit.Path, false)
+			if err != nil {
+				return nil, fmt.Errorf("mock edit path %q escapes isolated workspace %q: %w", edit.Path, canonRoot, err)
 			}
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return nil, fmt.Errorf("mkdir for %s: %w", target, err)
@@ -117,7 +121,7 @@ func (m *MockIntelligenceProvider) ExecuteTurn(ctx context.Context, input TurnIn
 			if err := os.WriteFile(target, []byte(edit.Content), 0o644); err != nil {
 				return nil, fmt.Errorf("write %s: %w", target, err)
 			}
-			changed = append(changed, edit.Path)
+			changed = append(changed, relClean)
 		}
 	}
 

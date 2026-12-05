@@ -6,9 +6,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Sskadii1/haise/internal/execsec"
 )
 
 func initTestGitRepo(t *testing.T) (string, string) {
@@ -96,25 +99,48 @@ func TestWorktreeIsolationAndDiffHashing(t *testing.T) {
 	}
 }
 
+func TestHelperChildTreeProcessGroup(t *testing.T) {
+	if _, err := os.Stat("spawn_child.marker"); err != nil {
+		return
+	}
+	cmd := exec.Command("sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("spawn sleep failed: %v", err)
+	}
+	if err := os.WriteFile("child.pid", []byte(strconv.Itoa(cmd.Process.Pid)), 0o644); err != nil {
+		t.Fatalf("write child.pid failed: %v", err)
+	}
+	_ = cmd.Wait()
+}
+
 func TestProcessGroupCancellationKillsChildTree(t *testing.T) {
 	compute := NewLocalComputeProvider("node-test", t.TempDir())
 	wsDir := t.TempDir()
 	pidFile := filepath.Join(wsDir, "child.pid")
+	if err := os.WriteFile(filepath.Join(wsDir, "spawn_child.marker"), []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 
-	// Spawn a background sleep inside the shell child so we can verify the entire process group dies.
-	cmd := "sleep 30 & echo $! > " + pidFile + "; wait"
-	res, err := compute.RunCommand(ctx, ExecSpec{
-		WorkDir: wsDir,
-		Command: cmd,
+	res, err := compute.RunSandboxed(ctx, execsec.ExecutionRequest{
+		Version:           execsec.ContractVersion,
+		OperationID:       execsec.OpFixtureExec,
+		Args:              []string{os.Args[0], "-test.run=TestHelperChildTreeProcessGroup"},
+		WorkDir:           wsDir,
+		WorkspaceRoot:     wsDir,
+		TrustClass:        execsec.TrustSyntheticFixture,
+		PreferredBackend:  execsec.BackendFixture,
+		NetworkPolicy:     execsec.NetworkNone,
+		ReadOnlyWorkspace: false,
+		Timeout:           200 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("RunCommand returned unexpected error: %v", err)
+	if err != nil && !errors.Is(err, execsec.ErrExecTimeout) {
+		t.Fatalf("RunSandboxed returned unexpected error: %v", err)
 	}
-	if !res.TimedOut {
-		t.Fatalf("expected TimedOut=true, got %+v", res)
+	if res == nil || !res.TimedOut {
+		t.Fatalf("expected TimedOut=true, got %+v err=%v", res, err)
 	}
 
 	pidBytes, err := os.ReadFile(pidFile)

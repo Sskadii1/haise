@@ -208,20 +208,27 @@ type HypothesisRecord struct {
 	RevealedAt       *time.Time `json:"revealed_at,omitempty"`
 }
 
-// EvidenceRecord captures immutable verification execution evidence bound to commit and artifact hashes.
+// EvidenceRecord captures immutable verification execution evidence bound to commit, plan, spec, sandbox backend, and artifact hashes.
 type EvidenceRecord struct {
-	ID            string    `json:"id"`
-	TaskID        string    `json:"task_id"`
-	Step          string    `json:"step"`
-	CommitSHA     string    `json:"commit_sha"`
-	ArtifactHash  string    `json:"artifact_hash"`
-	Command       string    `json:"command"`
-	ExitCode      int       `json:"exit_code"`
-	StdoutExcerpt string    `json:"stdout_excerpt"`
-	StderrExcerpt string    `json:"stderr_excerpt"`
-	DurationMs    int64     `json:"duration_ms"`
-	Verified      bool      `json:"verified"`
-	CreatedAt     time.Time `json:"created_at"`
+	ID               string    `json:"id"`
+	TaskID           string    `json:"task_id"`
+	Attempt          int       `json:"attempt,omitempty"`
+	LeaseToken       int64     `json:"lease_token,omitempty"`
+	PlanHash         string    `json:"plan_hash,omitempty"`
+	OperationID      string    `json:"operation_id,omitempty"`
+	SpecSHA256       string    `json:"spec_sha256,omitempty"`
+	ExecutionBackend string    `json:"execution_backend,omitempty"`
+	Blocked          bool      `json:"blocked,omitempty"`
+	Step             string    `json:"step"`
+	CommitSHA        string    `json:"commit_sha"`
+	ArtifactHash     string    `json:"artifact_hash"`
+	Command          string    `json:"command"`
+	ExitCode         int       `json:"exit_code"`
+	StdoutExcerpt    string    `json:"stdout_excerpt"`
+	StderrExcerpt    string    `json:"stderr_excerpt"`
+	DurationMs       int64     `json:"duration_ms"`
+	Verified         bool      `json:"verified"`
+	CreatedAt        time.Time `json:"created_at"`
 }
 
 // ApprovalStatus represents the decision state of a human or policy approval gate.
