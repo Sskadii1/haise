@@ -17,8 +17,8 @@ func TestSchemaV4ChildGraphMaterializationAndValidation(t *testing.T) {
 	if err := st.DB().QueryRowContext(ctx, `SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&schemaVer); err != nil {
 		t.Fatal(err)
 	}
-	if schemaVer != "4" {
-		t.Fatalf("expected schema_version=4, got %q", schemaVer)
+	if schemaVer != "4" && schemaVer != "5" {
+		t.Fatalf("expected schema_version 4 or 5, got %q", schemaVer)
 	}
 
 	proj := seedProject(t, st)

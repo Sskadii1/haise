@@ -16,7 +16,7 @@ import (
 
 const childTaskSelectCols = `id, parent_task_id, parent_attempt, plan_task_id, title, module, approved_plan_hash, baseline_commit,
 	dependency_candidate_base, expected_interfaces_json, acceptance_criteria_json, authorized_scope_json,
-	verify_command, resource_request_json, execution_permissions_json, provider_id, account_id,
+	verify_command, resource_request_json, execution_permissions_json, target_node_id, provider_id, account_id,
 	assigned_worker_id, assigned_worker_role, priority, max_retries, retry_count, max_rework_cycles, rework_count,
 	budget_seconds, state, current_attempt, lease_owner, lease_token, lease_expires_at,
 	workspace_id, workspace_path, artifact_id, artifact_hash, diff_hash, integrated_commit,
@@ -33,7 +33,7 @@ func scanChildTask(scanner interface{ Scan(dest ...any) error }) (domain.ChildTa
 		&c.ID, &c.ParentTaskID, &c.ParentAttempt, &c.PlanTaskID, &c.Title, &c.Module,
 		&c.ApprovedPlanHash, &c.BaselineCommit, &c.DependencyCandidateBase,
 		&expIfacesJSON, &accCritJSON, &scopeJSON, &c.VerifyCommand, &resReqJSON, &permsJSON,
-		&c.ProviderID, &c.AccountID, &c.AssignedWorkerID, &c.AssignedWorkerRole,
+		&c.TargetNodeID, &c.ProviderID, &c.AccountID, &c.AssignedWorkerID, &c.AssignedWorkerRole,
 		&c.Priority, &c.MaxRetries, &c.RetryCount, &c.MaxReworkCycles, &c.ReworkCount,
 		&c.BudgetSeconds, &c.State, &c.CurrentAttempt, &c.LeaseOwner, &c.LeaseToken, &leaseExpStr,
 		&c.WorkspaceID, &c.WorkspacePath, &c.ArtifactID, &c.ArtifactHash, &c.DiffHash, &c.IntegratedCommit,
@@ -148,7 +148,7 @@ func updateChildTaskTx(ctx context.Context, tx *sql.Tx, c domain.ChildTask, wher
 
 	query := `UPDATE child_tasks SET
 		dependency_candidate_base = ?, authorized_scope_json = ?, resource_request_json = ?, execution_permissions_json = ?,
-		assigned_worker_id = ?, assigned_worker_role = ?,
+		target_node_id = ?, assigned_worker_id = ?, assigned_worker_role = ?,
 		retry_count = ?, rework_count = ?, state = ?, current_attempt = ?,
 		lease_owner = ?, lease_token = ?, lease_expires_at = ?,
 		workspace_id = ?, workspace_path = ?, artifact_id = ?, artifact_hash = ?, diff_hash = ?, integrated_commit = ?,
@@ -157,7 +157,7 @@ func updateChildTaskTx(ctx context.Context, tx *sql.Tx, c domain.ChildTask, wher
 		WHERE id = ?`
 	args := []any{
 		c.DependencyCandidateBase, string(scopeJSON), string(resReqJSON), string(permsJSON),
-		string(c.AssignedWorkerID), string(c.AssignedWorkerRole),
+		c.TargetNodeID, string(c.AssignedWorkerID), string(c.AssignedWorkerRole),
 		c.RetryCount, c.ReworkCount, string(c.State), c.CurrentAttempt,
 		c.LeaseOwner, c.LeaseToken, leaseExp,
 		c.WorkspaceID, c.WorkspacePath, c.ArtifactID, c.ArtifactHash, c.DiffHash, c.IntegratedCommit,
@@ -321,16 +321,16 @@ func (s *SQLiteStore) MaterializeChildGraph(ctx context.Context, parentTaskID st
 			`INSERT INTO child_tasks (
 				id, parent_task_id, parent_attempt, plan_task_id, title, module, approved_plan_hash, baseline_commit,
 				dependency_candidate_base, expected_interfaces_json, acceptance_criteria_json, authorized_scope_json,
-				verify_command, resource_request_json, execution_permissions_json, provider_id, account_id,
+				verify_command, resource_request_json, execution_permissions_json, target_node_id, provider_id, account_id,
 				assigned_worker_id, assigned_worker_role, priority, max_retries, retry_count, max_rework_cycles, rework_count,
 				budget_seconds, state, current_attempt, lease_owner, lease_token,
 				workspace_id, workspace_path, artifact_id, artifact_hash, diff_hash, integrated_commit,
 				result_json, conflict_report_json, rework_feedback_json, mast_failure_code, error_message,
 				queued_at, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, 0, '', 0, '', '', '', '', '', '', '', '', ?, '', '', ?, ?, ?)`,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, 0, '', 0, '', '', '', '', '', '', '', '', ?, '', '', ?, ?, ?)`,
 			c.ID, c.ParentTaskID, c.ParentAttempt, c.PlanTaskID, c.Title, c.Module, c.ApprovedPlanHash, c.BaselineCommit,
 			string(expIfacesJSON), string(accCritJSON), string(scopeJSON),
-			c.VerifyCommand, string(resReqJSON), string(permsJSON), c.ProviderID, c.AccountID,
+			c.VerifyCommand, string(resReqJSON), string(permsJSON), c.TargetNodeID, c.ProviderID, c.AccountID,
 			string(c.AssignedWorkerID), string(c.AssignedWorkerRole), c.Priority, c.MaxRetries, c.MaxReworkCycles,
 			c.BudgetSeconds, string(c.State), string(reworkJSON), queuedAt, formatTime(now), formatTime(now),
 		)

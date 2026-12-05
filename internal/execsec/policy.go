@@ -327,6 +327,11 @@ func ValidateAndResolve(req ExecutionRequest) (*ResolvedExecution, error) {
 		nofile = defaultMaxOpenFiles
 	}
 
+	pidsLimit := req.PIDsLimit
+	if pidsLimit <= 0 {
+		pidsLimit = 128
+	}
+
 	argv := make([]string, 0, len(tmpl.FixedArgs)+len(req.Args))
 	argv = append(argv, tmpl.FixedArgs...)
 	argv = append(argv, req.Args...)
@@ -337,26 +342,28 @@ func ValidateAndResolve(req ExecutionRequest) (*ResolvedExecution, error) {
 	displayCmd := strings.Join(displayParts, " ")
 
 	resolved := &ResolvedExecution{
-		Version:            version,
-		OperationID:        req.OperationID,
-		DisplayCommand:     displayCmd,
-		Executable:         execPath,
-		Argv:               argv,
-		WorkDir:            canonWork,
-		WorkspaceRoot:      canonRoot,
-		WorkSubdir:         subDir,
-		TrustClass:         req.TrustClass,
-		NetworkPolicy:      netPolicy,
-		ReadOnlyWorkspace:  req.ReadOnlyWorkspace,
-		Timeout:            timeout,
-		MaxOutputBytes:     maxOut,
-		MemoryLimitBytes:   memLimit,
-		CPUQuotaSeconds:    cpuLimit,
-		FileSizeLimitBytes: fsizeLimit,
-		MaxOpenFiles:       nofile,
-		AllowNonZero:       req.AllowNonZero,
-		Env:                envList,
-		FixtureHandler:     req.FixtureHandler,
+		Version:                version,
+		OperationID:            req.OperationID,
+		DisplayCommand:         displayCmd,
+		Executable:             execPath,
+		Argv:                   argv,
+		WorkDir:                canonWork,
+		WorkspaceRoot:          canonRoot,
+		WorkSubdir:             subDir,
+		TrustClass:             req.TrustClass,
+		NetworkPolicy:          netPolicy,
+		ReadOnlyWorkspace:      req.ReadOnlyWorkspace,
+		RequireAggregateLimits: req.RequireAggregateLimits,
+		Timeout:                timeout,
+		MaxOutputBytes:         maxOut,
+		MemoryLimitBytes:       memLimit,
+		CPUQuotaSeconds:        cpuLimit,
+		FileSizeLimitBytes:     fsizeLimit,
+		MaxOpenFiles:           nofile,
+		PIDsLimit:              pidsLimit,
+		AllowNonZero:           req.AllowNonZero,
+		Env:                    envList,
+		FixtureHandler:         req.FixtureHandler,
 	}
 	resolved.SpecSHA256 = computeSpecSHA256(resolved)
 	return resolved, nil

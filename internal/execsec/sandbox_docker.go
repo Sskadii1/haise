@@ -120,6 +120,10 @@ func (d *DockerSandboxBackend) Execute(ctx context.Context, resolved *ResolvedEx
 		containerWorkDir = "/workspace/" + subDir
 	}
 
+	pidsLimit := resolved.PIDsLimit
+	if pidsLimit <= 0 {
+		pidsLimit = 128
+	}
 	memFlag := strconv.FormatInt(resolved.MemoryLimitBytes, 10)
 	args := []string{
 		"run", "--rm", "--init",
@@ -127,7 +131,7 @@ func (d *DockerSandboxBackend) Execute(ctx context.Context, resolved *ResolvedEx
 		"--read-only",
 		"--cap-drop=ALL",
 		"--security-opt=no-new-privileges:true",
-		"--pids-limit=128",
+		"--pids-limit=" + strconv.FormatInt(pidsLimit, 10),
 		"--memory=" + memFlag,
 		"--memory-swap=" + memFlag,
 		"--user=65534:65534",
@@ -149,5 +153,9 @@ func (d *DockerSandboxBackend) Execute(ctx context.Context, resolved *ResolvedEx
 
 	cmd := exec.Command(d.dockerBin, args...)
 	cmd.Env = resolved.Env
-	return runBoundedProcess(ctx, cmd, resolved, BackendDocker)
+	res, err := runBoundedProcess(ctx, cmd, resolved, BackendDocker)
+	if res != nil {
+		res.AggregateLimitsEnforced = true
+	}
+	return res, err
 }

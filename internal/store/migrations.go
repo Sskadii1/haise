@@ -442,6 +442,112 @@ func migrateV4(db *sql.DB) error {
 	return nil
 }
 
+func migrateV5(db *sql.DB) error {
+	nodeCols := []struct {
+		name string
+		ddl  string
+	}{
+		{"protocol_version", `ALTER TABLE nodes ADD COLUMN protocol_version TEXT NOT NULL DEFAULT 'haise.node.v1'`},
+		{"telemetry_json", `ALTER TABLE nodes ADD COLUMN telemetry_json TEXT NOT NULL DEFAULT '{}'`},
+		{"authorized_policy_json", `ALTER TABLE nodes ADD COLUMN authorized_policy_json TEXT NOT NULL DEFAULT '{}'`},
+		{"token_expires_at", `ALTER TABLE nodes ADD COLUMN token_expires_at TEXT`},
+		{"revoked_at", `ALTER TABLE nodes ADD COLUMN revoked_at TEXT`},
+		{"failure_count", `ALTER TABLE nodes ADD COLUMN failure_count INTEGER NOT NULL DEFAULT 0`},
+		{"last_error", `ALTER TABLE nodes ADD COLUMN last_error TEXT NOT NULL DEFAULT ''`},
+		{"drain_reason", `ALTER TABLE nodes ADD COLUMN drain_reason TEXT NOT NULL DEFAULT ''`},
+		{"quarantine_reason", `ALTER TABLE nodes ADD COLUMN quarantine_reason TEXT NOT NULL DEFAULT ''`},
+		{"updated_at", `ALTER TABLE nodes ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''`},
+	}
+	if err := ensureColumns(db, "nodes", nodeCols); err != nil {
+		return err
+	}
+
+	childCols := []struct {
+		name string
+		ddl  string
+	}{
+		{"target_node_id", `ALTER TABLE child_tasks ADD COLUMN target_node_id TEXT NOT NULL DEFAULT ''`},
+	}
+	if err := ensureColumns(db, "child_tasks", childCols); err != nil {
+		return err
+	}
+
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS node_enrollment_tokens (
+			id                     TEXT PRIMARY KEY,
+			node_name              TEXT NOT NULL,
+			allowed_role           TEXT NOT NULL,
+			token_hash             TEXT NOT NULL UNIQUE,
+			authorized_policy_json TEXT NOT NULL DEFAULT '{}',
+			created_by             TEXT NOT NULL,
+			expires_at             TEXT NOT NULL,
+			used_at                TEXT,
+			used_by_node_id        TEXT NOT NULL DEFAULT '',
+			revoked_at             TEXT,
+			created_at             TEXT NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_enrollment_tokens_hash ON node_enrollment_tokens(token_hash);`,
+		`CREATE INDEX IF NOT EXISTS idx_enrollment_tokens_exp ON node_enrollment_tokens(expires_at);`,
+		`CREATE TABLE IF NOT EXISTS node_assignments (
+			id                        TEXT PRIMARY KEY,
+			parent_task_id            TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+			child_task_id             TEXT NOT NULL REFERENCES child_tasks(id) ON DELETE CASCADE,
+			attempt_number            INTEGER NOT NULL,
+			plan_task_id              TEXT NOT NULL,
+			node_id                   TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+			workspace_id              TEXT NOT NULL DEFAULT '',
+			plan_hash                 TEXT NOT NULL,
+			baseline_commit           TEXT NOT NULL,
+			dependency_candidate_hash TEXT NOT NULL DEFAULT '',
+			lease_token               INTEGER NOT NULL,
+			lease_expires_at          TEXT NOT NULL,
+			request_id                TEXT NOT NULL DEFAULT '',
+			state                     TEXT NOT NULL,
+			cancel_requested          INTEGER NOT NULL DEFAULT 0,
+			source_bundle_hash        TEXT NOT NULL DEFAULT '',
+			source_bundle_bytes       INTEGER NOT NULL DEFAULT 0,
+			artifact_path             TEXT NOT NULL DEFAULT '',
+			artifact_hash             TEXT NOT NULL DEFAULT '',
+			artifact_bytes            INTEGER NOT NULL DEFAULT 0,
+			manifest_json             TEXT NOT NULL DEFAULT '',
+			execution_backend         TEXT NOT NULL DEFAULT '',
+			result_json               TEXT NOT NULL DEFAULT '',
+			error_message             TEXT NOT NULL DEFAULT '',
+			assigned_at               TEXT NOT NULL,
+			renewed_at                TEXT,
+			completed_at              TEXT,
+			updated_at                TEXT NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_node_assignments_node ON node_assignments(node_id, state);`,
+		`CREATE INDEX IF NOT EXISTS idx_node_assignments_child ON node_assignments(child_task_id, attempt_number DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_node_assignments_expiry ON node_assignments(state, lease_expires_at);`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_node_assignments_active_child ON node_assignments(child_task_id) WHERE state IN ('ASSIGNED', 'RUNNING', 'CANCELLING', 'ARTIFACT_RECEIVED');`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_node_assignments_req ON node_assignments(node_id, request_id) WHERE request_id != '';`,
+		`CREATE TABLE IF NOT EXISTS p4_metrics (
+			scope_id                   TEXT PRIMARY KEY,
+			heartbeat_requests         INTEGER NOT NULL DEFAULT 0,
+			heartbeat_bytes            INTEGER NOT NULL DEFAULT 0,
+			assignments_created        INTEGER NOT NULL DEFAULT 0,
+			assignments_expired        INTEGER NOT NULL DEFAULT 0,
+			assignments_reassigned     INTEGER NOT NULL DEFAULT 0,
+			source_bytes_transferred   INTEGER NOT NULL DEFAULT 0,
+			artifact_bytes_transferred INTEGER NOT NULL DEFAULT 0,
+			scheduling_latency_ms_last REAL NOT NULL DEFAULT 0,
+			assignment_latency_ms_last REAL NOT NULL DEFAULT 0,
+			artifact_transfer_ms_last  REAL NOT NULL DEFAULT 0,
+			recovery_duration_ms_last  REAL NOT NULL DEFAULT 0,
+			updated_at                 TEXT NOT NULL
+		);`,
+		`INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '5');`,
+	}
+	for _, s := range stmts {
+		if _, err := db.Exec(s); err != nil {
+			return fmt.Errorf("migrate v5: %w", err)
+		}
+	}
+	return nil
+}
+
 func ensureColumns(db *sql.DB, table string, cols []struct {
 	name string
 	ddl  string

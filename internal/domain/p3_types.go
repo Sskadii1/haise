@@ -160,10 +160,11 @@ type ResourceRequest struct {
 
 // ExecutionPermissions enforces least-privilege sandbox and containment constraints on a child execution.
 type ExecutionPermissions struct {
-	ReadOnly           bool `json:"read_only"`
-	AllowNetwork       bool `json:"allow_network"`
-	RequireContainment bool `json:"require_containment"`
-	RequireSandbox     bool `json:"require_sandbox"`
+	ReadOnly               bool `json:"read_only"`
+	AllowNetwork           bool `json:"allow_network"`
+	RequireContainment     bool `json:"require_containment"`
+	RequireSandbox         bool `json:"require_sandbox"`
+	RequireAggregateLimits bool `json:"require_aggregate_limits,omitempty"`
 }
 
 // DependencyArtifactRef records the verified output artifact and integrated commit inherited from an upstream dependency.
@@ -194,6 +195,7 @@ type ChildTask struct {
 	VerifyCommand           string                  `json:"verify_command,omitempty"`
 	ResourceRequest         ResourceRequest         `json:"resource_request"`
 	ExecutionPermissions    ExecutionPermissions    `json:"execution_permissions"`
+	TargetNodeID            string                  `json:"target_node_id,omitempty"`
 	ProviderID              string                  `json:"provider_id"`
 	AccountID               string                  `json:"account_id,omitempty"`
 	AssignedWorkerID        AgentRole               `json:"assigned_worker_id,omitempty"`
