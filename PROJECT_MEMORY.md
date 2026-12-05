@@ -1,9 +1,32 @@
 # HAISE V9 Project Memory & Milestone Log
 
 ## Current Status Summary
-- **Active Branch:** `feat/haise-p25-execution-hardening` (implementation commit `0dd5b51a591dda80af508b60497226ea452dfa82`, stacked on P2 checkpoint `feat/haise-p2-dual-sublead` @ `f56dbb1`; Draft PR #1, Stacked Draft PR #2, and Stacked Draft PR #3 [`https://github.com/Sskadii1/haise/pull/3`] open and unmerged; `main` untouched at `c7e84a2270080e8663cc4269876d90dc160f27ab`)
-- **Completed Phases:** **P0** (Upstream & Environment Audit), **P1** (Minimal Working Runtime MVP + Hardening), **P2** (`P2_RECOVERED_REMOTE_VERIFIED` / `P2_CONDITIONAL_PASS`), **P2.5** (**`P25_CONDITIONAL_PASS`**: `P25_SECURITY_MOCK_VALIDATED` + `P25_SANDBOX_VALIDATED` for `linux-ns`; `docker` `SANDBOX_BLOCKER` [no local image]; live CLIs `P25_BLOCKED` / `CONFIG_BLOCKER` on `devbox`)
-- **Next Recommended Phase:** **P3** (Resource-Aware Elastic Worker Pool 1–4 over `SynthesizedEngineeringPlan`) + Live-CLI / Docker Sandbox Validation on Node B / Node C
+- **Active Branch:** `feat/haise-p3-elastic-workers` (Checkpoint 3 `c2b2f996d03f4d20f1be90334263d8f429130c9d`, stacked on `feat/haise-p25-execution-hardening` @ `3a9c2d72b1562326be8cca70c46bfc1f09295d71`; Draft PRs #1–#3 + Stacked Draft PR #4 open and unmerged; `main` untouched at `c7e84a2270080e8663cc4269876d90dc160f27ab`)
+- **Completed Phases:** **P0** (Upstream & Environment Audit), **P1** (Minimal Working Runtime MVP + Hardening), **P2** (`P2_RECOVERED_REMOTE_VERIFIED` / `P2_CONDITIONAL_PASS`), **P2.5** (`P25_CONDITIONAL_PASS`), **P3** (**`P3_CONDITIONAL_PASS`**: `P3_MOCK_VALIDATED` + `P3_SANDBOX_VALIDATED` [`linux-ns`]; `docker` `SANDBOX_BLOCKER`; live external CLIs `P3_BLOCKED` / `CONFIG_BLOCKER` on `devbox`)
+- **Next Recommended Phase:** **P4** (Distributed Execution over Tailscale) + Live-CLI / Docker Container Validation on Node B / Node C
+
+---
+
+## Milestone Record — Phase P3 Resource-Aware Elastic Worker Pool (`2026-12-05`)
+
+### 1. What Was Implemented
+- **Schema v4 & Durable Child Task Graph (`internal/domain/p3_types.go`, `internal/store/{migrations,sqlite,sqlite_p3}.go`):** Added `child_tasks`, `child_task_dependencies`, `child_attempts`, `integration_queue`, and `integration_checkpoints`; `ChildTaskState` machine (`ValidateChildTransition`); monotonic `lease_token` fencing across all child & queue mutations; idempotent `MaterializeChildGraph`, `PromoteReadyChildTasks`, `PropagateDependencyFailure`, `recoverP3InFlightScoped` (syncing queue lease tokens and preserving completed children), and `GetValidatedSynthesizedPlanByHash` for plan reuse across crash/pause recovery.
+- **Resource Governor & Bounded Adaptive Pool (`internal/controlplane/{governor,worker_pool}.go`):** `LinuxSystemResourcesProvider` samples `/proc/meminfo`, `runtime.NumCPU()`, `/proc/<pid>/stat` trees, and cgroup v2 (`memory.*`, `cpu.max`, `pids.*`). `ResourceGovernor.TryAdmit` reserves capacity atomically with OS headroom (`max(2048 MiB, 20%)`), clamps CPU (`cpu=2` on 2-vCPU `devbox`) vs I/O (`io=4`) workload concurrency independently, fails safe (`0` capacity) on unknown host specs, caps unknown-quota external providers (`1`), prevents child starvation, and feeds back historical peak memory. `WorkerPool` manages 4 bounded slots (`worker_1..4`) with dynamic role assignment (`DetermineWorkerRole`).
+- **Workspace Lineage & Serialized Integrator (`internal/controlplane/{workspace_lineage,integrator,engine_p3}.go`):** Private per-parent candidate clones leaving user `proj.RepoPath` and `main` untouched; transitive dependency base commits (`refs/haise/depbase/<hash16>`); symlink/traversal/authorized-scope & read-only enforcement; SHA-256 immutable patch extraction; serialized 3-way apply + sibling overlap detection (`CONFLICT`) + fail-closed `execsec` child/parent verification (`VERIFICATION_FAILED` + rollback preserving `CandidateCommit`) + bound approval invalidation; plus `engine.go` cached-plan `ANALYZING -> PLANNING -> EXECUTING` recovery transition fix.
+- **MAST P3 Guards (`internal/mast/detector.go`):** Added `FM-1.1` duplicate plan tasks (`DetectDuplicatePlanTasks`), `FM-1.4` deadlock (`DetectDependencyDeadlock`), `FM-3.4` scope violation, `FM-3.5` rework budget exhaustion, and `FM-3.6` test tampering (`DetectTestTampering`).
+- **Observability API, UI & CLI (`internal/api/`, `internal/ui/`, `cmd/haise/` `0.3.0-p3`):** `GET /api/v1/pool`, `GET /api/v1/tasks/{id}/children`, `GET /api/v1/tasks/{id}/integration`, enriched `/api/v1/health`, CLI `haise pool`, `haise task graph`, `--workers` `[1..4]`, `haise doctor` cgroup/pool/`aggregate_limits_enforced` reporting, and dashboard Worker Pool + Children & Integration live SSE views.
+
+### 2. Observed P3 Verification (`2026-12-05` on `devbox`)
+- **`go vet ./... && go test -v -race -timeout 300s -count=1 ./...`:** **PASS** (**114/114 runnable top-level tests passed** across **10 testable packages**, `1` skipped [`TestP3ControlledBenchmarkSuite` gated by `HAISE_RUN_BENCHMARKS=1`], `0` failures, `0` races; includes **`38/38` P3 tests `TestP3_01`..`TestP3_38`** in `internal/controlplane`).
+- **Sequential E2E Verification (`./scripts/verify_p*_e2e.sh` & `verify_p25_security.sh`):**
+  - `verify_p1_e2e.sh`: **PASS** (Idle `16,592 KiB`, Active `20,944 KiB`).
+  - `verify_p2_e2e.sh`: **PASS** (Idle `16,496 KiB`, Active `20,808 KiB`).
+  - `verify_p25_security.sh`: **PASS** (Idle `16,664 KiB`, Active `19,812 KiB`, PeakTreeRSS `20,584 KiB`).
+  - `verify_p3_e2e.sh`: **PASS** (Idle `16,464 KiB`, Active Peak `21,140 KiB`, PeakTreeRSS `50,944 KiB`, `--workers 4`, `pool_capacity` `cpu=2/io=4`, 4-child Diamond DAG `T1->T2,T3->T4`, `peak_workers=2`, `eff_cap=2`, `backend=linux-ns`, user `main` untouched, bound approval -> `COMPLETED`).
+- **Controlled Benchmarks (`HAISE_RUN_BENCHMARKS=1`, `TestP3ControlledBenchmarkSuite`, `183.701s`):**
+  - Workload A (I/O, `DelayMs=300`): queue wait `8,758 ms -> 5,580 ms -> 445 ms` (`peak_workers` `1 -> 2 -> 4`), wall median `8,222 -> 7,736 -> 7,342 ms`, CP RSS `18.70–19.49 MiB`.
+  - Workload B (CPU `linux-ns` `go test`): `effective_cpu_cap=2` throttled `w=4` to `peak_workers=2`, wall median `7,326 -> 7,040 -> 6,951 ms`, CP RSS `19.43–19.70 MiB`.
+- **Explicit Classifications:** **`P3_MOCK_VALIDATED`** + **`P3_SANDBOX_VALIDATED`** (`linux-ns`, `aggregate_limits_enforced=false` per-process `prlimit`) + **`SANDBOX_BLOCKER`** (`docker` image unset) + **`P3_BLOCKED`** (`CONFIG_BLOCKER` live CLIs absent on `devbox`) -> **`P3_CONDITIONAL_PASS`**.
 
 ---
 

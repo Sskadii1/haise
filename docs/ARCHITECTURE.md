@@ -27,18 +27,20 @@
   │  └──────┬───────┘    └──────┬────────┘  │
   │         └─────────┬─────────┘           │
   │                   ▼                     │
-  │   controlplane.Engine (Bounded Pool)    │
-  │   ├── debate  (Peer Sublead A/B & DAG)  │
-  │   ├── execsec (haise.exec.v1 + Sandbox) │
-  │   ├── policy  (Bind, Auth, Scopes, Gate)│
-  │   ├── mast    (FM-1.1, 1.3, 3.1, 3.2)   │
-  │   ├── redact  (Literals & Token Regexes)│
-  │   └── store.SQLiteStore (WAL + v3 Fence)│
-  └─────────┬───────────────────┬───────────┘
+  │   controlplane.Engine (P3 Bounded Pool)  │
+  │   ├── governor/pool (Workers 1-4, cg2)   │
+  │   ├── lineage+integrator (3-way+rollback) │
+  │   ├── debate  (Peer Sublead A/B & DAG)   │
+  │   ├── execsec (haise.exec.v1 + Sandbox)  │
+  │   ├── policy  (Bind, Auth, Scopes, Gate) │
+  │   ├── mast    (FM-1.1,1.3,1.4,3.1-3.6)   │
+  │   ├── redact  (Literals & Token Regexes) │
+  │   └── store.SQLiteStore (WAL + v4 Fence) │
+  └─────────┬───────────────────┬────────────┘
             │                   │
             ▼                   ▼
   IntelligenceProvider    ComputeProvider + execsec
-  - mock (symlink-safe)   - local-compute (worktree + NewHardenedGitCmd)
+  - mock (symlink-safe)   - local-compute (cand clone+worktree)
   - cli-codex (direct argv) - docker (fail-closed OCI; SANDBOX_BLOCKER if unset)
   - cli-antigravity         - linux-ns (unshare+pivot_root+ro+netns+uid65534)
   - cli-copilot             - [P4] remote-node / [P5] colab-cli
