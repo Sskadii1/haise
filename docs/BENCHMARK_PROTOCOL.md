@@ -1,4 +1,4 @@
-# HAISE Benchmark & Scientific Evaluation Protocol (P3, P6 & P9)
+# HAISE Benchmark & Scientific Evaluation Protocol (P3, P4A, P6 & P9)
 
 ## 1. Principles & Honesty Rules
 
@@ -7,7 +7,8 @@
   1. Exact target repository commit SHA (`BaselineCommit`).
   2. Exact task specification and acceptance test suite (`VerifyCommand`).
   3. Provider model identifiers, temperature/parameters, and execution timeout/retry budget.
-- **Phase P3 Scaling Harness (`HAISE_RUN_BENCHMARKS=1`, `TestP3ControlledBenchmarkSuite`):** Evaluates `1 vs 2 vs 4` requested workers across I/O-bound and CPU-bound `linux-ns` `go test` workloads (`1 cold + 3 warm` runs per point), reporting median and min–max wall, queue wait, execution, integration, verification, effective cap, peak workers, and RSS in [P3_BENCHMARK_RESULTS.md](P3_BENCHMARK_RESULTS.md).
+- **Phase P3 Scaling Harness (`HAISE_RUN_BENCHMARKS=1`, `TestP3ControlledBenchmarkSuite`):** Evaluates `1 vs 2 vs 4` requested workers across I/O-bound and CPU-bound `linux-ns` `go test` workloads (`1 cold + 3 warm` runs per point) in [P3_BENCHMARK_RESULTS.md](P3_BENCHMARK_RESULTS.md).
+- **Phase P4A Loopback Cluster Harness (`HAISE_RUN_BENCHMARKS=1`, `TestP4ControlledBenchmarkSuite`):** Evaluates `LocalOnly_2Workers` vs `Remote_1Runner_2Slots` vs `Remote_2Runners_4Slots` over real TLS 1.3 (`1 cold + 3 warm` runs) plus a `SIGKILL` failover sample in [P4_BENCHMARK_RESULTS.md](P4_BENCHMARK_RESULTS.md), disclosing `devbox` loopback 2-vCPU contention explicitly rather than extrapolating to physical hosts.
 
 ---
 
