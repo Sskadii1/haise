@@ -32,9 +32,13 @@ type CapabilityStatus struct {
 // TurnInput passes isolated workspace context and instructions to an IntelligenceProvider.
 type TurnInput struct {
 	TaskID                string
+	ChildTaskID           string
+	PlanTaskID            string
 	AgentRole             string
+	WorkerRole            string
 	Phase                 string // worker_execution | sublead_analysis | sublead_debate
 	ReadOnly              bool
+	RequireContainment    bool
 	SessionID             string
 	AccountID             string
 	NodeID                string
@@ -44,6 +48,8 @@ type TurnInput struct {
 	StructuredContextJSON string
 	WorkspacePath         string
 	BaselineSHA           string
+	CandidateBaseSHA      string
+	AuthorizedScope       []string
 	ReworkFeedback        []string
 	Round                 int
 }

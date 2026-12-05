@@ -166,3 +166,46 @@ func TestMockProviderBlocksPathTraversal(t *testing.T) {
 		t.Fatalf("expected path traversal edit to be rejected")
 	}
 }
+
+func TestCLIProviderFailsClosedWithoutContainment(t *testing.T) {
+	binDir := t.TempDir()
+	wsDir := t.TempDir()
+	dataDir := t.TempDir()
+	sentinel := filepath.Join(wsDir, "ran_without_containment")
+
+	// Even when binary IS present on PATH and env secret exists, write or RequireContainment turns MUST fail closed if HAISE_PROVIDER_SANDBOX_IMAGE is unset.
+	script := "#!/bin/sh\ntouch \"" + sentinel + "\"\necho should-not-run\n"
+	if err := os.WriteFile(filepath.Join(binDir, "codex"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	t.Setenv(EnvProviderSandboxImage, "")
+
+	compute := NewLocalComputeProvider("node-cli-containment", dataDir)
+	cliProv := NewCLIIntelligenceProvider(KnownCLIProfiles["cli-codex"], compute)
+
+	for _, tc := range []struct {
+		name               string
+		readOnly           bool
+		requireContainment bool
+	}{
+		{name: "write_turn", readOnly: false, requireContainment: false},
+		{name: "explicit_containment", readOnly: true, requireContainment: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := cliProv.ExecuteTurn(context.Background(), TurnInput{
+				TaskID:             "t-contain",
+				Title:              "Containment check",
+				WorkspacePath:      wsDir,
+				ReadOnly:           tc.readOnly,
+				RequireContainment: tc.requireContainment,
+			})
+			if !errors.Is(err, ErrProviderContainmentBlocked) {
+				t.Fatalf("expected ErrProviderContainmentBlocked, got %v", err)
+			}
+			if _, stErr := os.Stat(sentinel); !errors.Is(stErr, os.ErrNotExist) {
+				t.Fatalf("external CLI binary executed despite missing containment!")
+			}
+		})
+	}
+}

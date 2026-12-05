@@ -82,11 +82,13 @@ func (d *DockerSandboxBackend) Probe(ctx context.Context) BackendStatus {
 	}
 
 	return BackendStatus{
-		Kind:            BackendDocker,
-		Available:       true,
-		Readiness:       "READY",
-		Image:           d.image,
-		IsolationDetail: fmt.Sprintf("docker engine %s (--network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user=65534:65534)", serverVer),
+		Kind:                    BackendDocker,
+		Available:               true,
+		Readiness:               "READY",
+		Image:                   d.image,
+		IsolationDetail:         fmt.Sprintf("docker engine %s (--network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user=65534:65534)", serverVer),
+		AggregateLimitsEnforced: true,
+		LimitScopeNote:          "container cgroup memory + pids-limit enforcement",
 	}
 }
 

@@ -133,12 +133,14 @@ type ExecutionResult struct {
 
 // BackendStatus reports live readiness and isolation posture for a sandbox backend.
 type BackendStatus struct {
-	Kind            BackendKind `json:"kind"`
-	Available       bool        `json:"available"`
-	Readiness       string      `json:"readiness"`
-	IsolationDetail string      `json:"isolation_detail"`
-	BlockerReason   string      `json:"blocker_reason,omitempty"`
-	Image           string      `json:"image,omitempty"`
+	Kind                    BackendKind `json:"kind"`
+	Available               bool        `json:"available"`
+	Readiness               string      `json:"readiness"`
+	IsolationDetail         string      `json:"isolation_detail"`
+	BlockerReason           string      `json:"blocker_reason,omitempty"`
+	Image                   string      `json:"image,omitempty"`
+	AggregateLimitsEnforced bool        `json:"aggregate_limits_enforced"`
+	LimitScopeNote          string      `json:"limit_scope_note,omitempty"`
 }
 
 // Backend executes already-validated ResolvedExecution contracts within an isolation boundary.

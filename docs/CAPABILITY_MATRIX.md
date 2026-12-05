@@ -39,7 +39,12 @@ Classification taxonomy strictly follows Phase P0 directive:
 | Evidence-Grounded Dual-Sublead Debate & DAG Synthesis (`mock` / Test Providers) | `VERIFIED_BY_TEST` | `internal/debate/` + `internal/controlplane/p2_test.go` + `scripts/verify_p2_e2e.sh` (`P2_MOCK_VALIDATED`) |
 | Live Cross-Provider Sublead Debate (`cli-codex` vs `cli-antigravity`) | `REQUIRES_EXTENSION` | Control plane & direct-argv CLI args ready; live execution `P25_BLOCKED` on `devbox` (`codex`/`agy` absent) until Node B/C test |
 | Commit/Artifact-Bound Human Approval Gate (`ApproveTaskBound`, `blocked=0`) | `VERIFIED_BY_TEST` | `internal/store/sqlite_p2.go`, `internal/api/server.go` (`TestHardening_ApprovalBoundToCommitAndArtifactHash`, HTTP `409` mismatch test) |
-| Elastic Worker Pool (Workers 1–4) & Role Credit Scoring | `REQUIRES_EXTENSION` | Scheduled for **P3** (consumes P2 `SynthesizedEngineeringPlan`) |
+| Elastic Worker Pool (Workers 1–4), Dynamic Role Assignment & DAG Scheduler | `VERIFIED_BY_TEST` | `internal/controlplane/{worker_pool,engine_p3}.go` (`TestP3_01..13,32,33,35`, `verify_p3_e2e.sh`, `P3_MOCK_VALIDATED`) |
+| `ResourceGovernor` (Host/Cgroup v2 Headroom, CPU/I/O Caps, Starvation & Quota Fairness) | `VERIFIED_BY_TEST` | `internal/controlplane/governor.go` (`TestP3_07..12,35`, `TestP3ControlledBenchmarkSuite`) |
+| Schema v4 Durable Child Graph, Transitive Dependency Base & Serialized 3-Way `Integrator` | `VERIFIED_BY_TEST` | `internal/store/sqlite_p3.go`, `internal/controlplane/{workspace_lineage,integrator}.go` (`TestP3_14..34`) |
+| P3 MAST Guards (`FM-1.1` duplicates, `FM-1.4` deadlock, `FM-3.4..3.6`) | `VERIFIED_BY_TEST` | `internal/mast/detector.go` (`TestP3MASTDetectors`, `TestP3_15,18,19,34`) |
+| `linux-ns` Per-Process Limit Scope Disclosure (`AggregateLimitsEnforced=false`) | `VERIFIED_BY_TEST` | `internal/execsec/sandbox_linux.go`, `cmd/haise/main.go` (`TestP3_38`, `haise doctor`) |
+| Multi-Worker P3 APIs, Dashboard Panels & CLI (`haise pool`, `haise task graph`) | `VERIFIED_BY_TEST` | `internal/api/server.go`, `internal/ui/`, `cmd/haise/main.go` (`TestAPIP3PoolAndChildGraphEndpoints`, `verify_p3_e2e.sh`) |
 | Multi-Node Tailscale Execution & Remote Worker Placement | `REQUIRES_EXTENSION` | Node auth/heartbeat store ready; remote worker runner scheduled for **P4** |
 | Google Colab Ephemeral Compute Provider (`google-colab-cli`) | `DOCUMENTED_ONLY` | Upstream `google-colab-cli` audited (Linux/macOS only); Go wrapper scheduled for **P5** |
 | Local LLM Supervisor & Shadow-Mode Benchmark Harness (`llama.cpp`) | `REQUIRES_EXTENSION` | Deterministic shadow stub in P1; local LLM integration scheduled for **P6** |

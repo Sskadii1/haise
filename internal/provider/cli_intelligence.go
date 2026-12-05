@@ -9,9 +9,16 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/Sskadii1/haise/internal/execsec"
 )
 
-var ErrProviderUnavailable = errors.New("external intelligence provider CLI unavailable")
+const EnvProviderSandboxImage = "HAISE_PROVIDER_SANDBOX_IMAGE"
+
+var (
+	ErrProviderUnavailable        = errors.New("external intelligence provider CLI unavailable")
+	ErrProviderContainmentBlocked = fmt.Errorf("%w: real coding CLI requires approved OS/container containment boundary (%s unset or unavailable)", execsec.ErrSandboxBlocker, EnvProviderSandboxImage)
+)
 
 // CLIProfile stores official CLI invocation conventions aligned with Gas City profiles
 // and split between read-only analysis/debate modes and workspace-write execution modes.
@@ -47,7 +54,7 @@ var KnownCLIProfiles = map[string]CLIProfile{
 		ID:           "cli-copilot",
 		Binary:       "copilot",
 		ReadOnlyArgs: []string{"--no-ask-user", "-p"},
-		WriteArgs:    []string{"--yolo", "--no-ask-user", "-p"},
+		WriteArgs:    []string{"--no-ask-user", "-p"},
 		AuthEnvVars:  []string{"COPILOT_GITHUB_TOKEN", "COPILOT_PROVIDER_API_KEY", "GH_TOKEN"},
 	},
 }
@@ -133,7 +140,25 @@ func (c *CLIIntelligenceProvider) Probe(ctx context.Context) CapabilityStatus {
 	}
 }
 
+func checkProviderContainment(ctx context.Context) error {
+	img := strings.TrimSpace(os.Getenv(EnvProviderSandboxImage))
+	if img == "" {
+		return ErrProviderContainmentBlocked
+	}
+	docker := execsec.NewDockerSandboxBackend(img)
+	st := docker.Probe(ctx)
+	if !st.Available {
+		return fmt.Errorf("%w: %s", ErrProviderContainmentBlocked, st.BlockerReason)
+	}
+	return nil
+}
+
 func (c *CLIIntelligenceProvider) ExecuteTurn(ctx context.Context, input TurnInput) (*TurnOutput, error) {
+	if !input.ReadOnly || input.RequireContainment {
+		if err := checkProviderContainment(ctx); err != nil {
+			return nil, err
+		}
+	}
 	bin, err := c.resolveBinary()
 	if err != nil {
 		return nil, err

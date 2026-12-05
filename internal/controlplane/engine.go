@@ -23,14 +23,20 @@ import (
 
 // Config configures the deterministic HAISE control plane engine.
 type Config struct {
-	DataDir        string
-	NodeID         string
-	NodeName       string
-	NodeRole       domain.NodeRole
-	MaxWorkers     int
-	LeaseTTL       time.Duration
-	PollInterval   time.Duration
-	DefaultQuota   int // max runs per provider/account per day window (0 = unlimited)
+	DataDir                 string
+	NodeID                  string
+	NodeName                string
+	NodeRole                domain.NodeRole
+	MaxWorkers              int
+	RequestedWorkers        int
+	GovernorExplicitZero    bool
+	SystemResources         SystemResourcesProvider
+	ProviderConcurrencyCaps map[string]int
+	UnknownQuotaProviders   map[string]bool
+	AccountConcurrencyCap   int
+	LeaseTTL                time.Duration
+	PollInterval            time.Duration
+	DefaultQuota            int // max runs per provider/account per day window (0 = unlimited)
 }
 
 // Engine is the single authoritative scheduler and lifecycle coordinator for HAISE.
@@ -41,6 +47,11 @@ type Engine struct {
 	providers   map[string]provider.IntelligenceProvider
 	coordinator *debate.Coordinator
 	localNode   domain.NodeInfo
+
+	governor   *ResourceGovernor
+	pool       *WorkerPool
+	candMgr    *CandidateManager
+	integrator *Integrator
 
 	sem    chan struct{}
 	wakeCh chan struct{}
@@ -57,6 +68,16 @@ func NewEngine(cfg Config, st *store.SQLiteStore, compute provider.ComputeProvid
 	}
 	if cfg.MaxWorkers <= 0 {
 		cfg.MaxWorkers = 2
+	}
+	reqWorkers := cfg.RequestedWorkers
+	if !cfg.GovernorExplicitZero && reqWorkers == 0 {
+		reqWorkers = cfg.MaxWorkers
+	}
+	if reqWorkers < 0 {
+		reqWorkers = 0
+	}
+	if reqWorkers > 4 {
+		reqWorkers = 4
 	}
 	if cfg.LeaseTTL <= 0 {
 		cfg.LeaseTTL = 30 * time.Second
@@ -83,12 +104,46 @@ func NewEngine(cfg Config, st *store.SQLiteStore, compute provider.ComputeProvid
 		provMap[p.ID()] = p
 	}
 
+	sysRes := cfg.SystemResources
+	if sysRes == nil {
+		sysRes = NewLinuxSystemResourcesProvider(
+			filepath.Join(cfg.DataDir, "workspaces"),
+			filepath.Join(cfg.DataDir, "candidates"),
+			filepath.Join(cfg.DataDir, "artifacts"),
+		)
+	}
+	unknownQuota := cfg.UnknownQuotaProviders
+	if unknownQuota == nil {
+		unknownQuota = map[string]bool{
+			"cli-codex":       true,
+			"cli-antigravity": true,
+			"cli-copilot":     true,
+		}
+	}
+
+	candMgr := NewCandidateManager(cfg.DataDir)
+	pool := NewWorkerPool(cfg.NodeID)
+	gov := NewResourceGovernor(GovernorConfig{
+		RequestedConcurrency:    reqWorkers,
+		Sys:                     sysRes,
+		Store:                   st,
+		DefaultQuota:            cfg.DefaultQuota,
+		ProviderConcurrencyCaps: cfg.ProviderConcurrencyCaps,
+		UnknownQuotaProviders:   unknownQuota,
+		AccountConcurrencyCap:   cfg.AccountConcurrencyCap,
+	})
+	integrator := NewIntegrator(st, compute, candMgr)
+
 	e := &Engine{
 		cfg:         cfg,
 		store:       st,
 		compute:     compute,
 		providers:   provMap,
 		coordinator: debate.NewCoordinator(st, compute, provMap, cfg.NodeID, provider.ReadSelfRSSBytes),
+		governor:    gov,
+		pool:        pool,
+		candMgr:     candMgr,
+		integrator:  integrator,
 		sem:         make(chan struct{}, cfg.MaxWorkers),
 		wakeCh:      make(chan struct{}, 16),
 		activeCancels: make(map[string]context.CancelFunc),
@@ -407,7 +462,9 @@ func (e *Engine) runWorkerTask(ctx context.Context, task domain.Task) {
 	}
 
 	if task.State == domain.StateAnalyzing {
-		task, err = e.runComplexAnalysisPhase(ctx, proj, task, &tl, &pl)
+		var synthPlan *debate.SynthesizedEngineeringPlan
+		var planAttempt int
+		task, synthPlan, planAttempt, err = e.runComplexAnalysisPhase(ctx, proj, task, &tl, &pl)
 		if err != nil {
 			if errors.Is(err, execsec.ErrSandboxBlocker) && !errors.Is(err, store.ErrStaleLease) && !domain.IsTerminal(task.State) {
 				_, _ = e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateFailed, "sandbox", func(t *domain.Task) {
@@ -419,6 +476,10 @@ func (e *Engine) runWorkerTask(ctx context.Context, task domain.Task) {
 			if ctx.Err() == nil && !errors.Is(err, store.ErrStaleLease) && !domain.IsTerminal(task.State) {
 				e.handleExecutionFailure(ctx, task, &tl, &pl, "complex_analysis", redact.String(err.Error()), "")
 			}
+			return
+		}
+		if task.Complexity.UsesDualSublead() && synthPlan != nil && len(synthPlan.ImplementationTasks) > 0 {
+			e.executeP3Workflow(ctx, proj, task, synthPlan, planAttempt, &tl, &pl)
 			return
 		}
 	} else if task.Complexity == domain.ComplexityTrivial {
@@ -759,14 +820,46 @@ func (e *Engine) runWorkerTask(ctx context.Context, task domain.Task) {
 	}
 }
 
-func (e *Engine) runComplexAnalysisPhase(ctx context.Context, proj domain.Project, task domain.Task, tl *domain.TaskLedger, pl *domain.ProgressLedger) (domain.Task, error) {
+func (e *Engine) runComplexAnalysisPhase(ctx context.Context, proj domain.Project, task domain.Task, tl *domain.TaskLedger, pl *domain.ProgressLedger) (domain.Task, *debate.SynthesizedEngineeringPlan, int, error) {
+	if task.SynthesizedPlanHash != "" {
+		if planAttempt, planJSON, gErr := e.store.GetValidatedSynthesizedPlanByHash(ctx, task.ID, task.SynthesizedPlanHash); gErr == nil {
+			var cachedPlan debate.SynthesizedEngineeringPlan
+			if json.Unmarshal([]byte(planJSON), &cachedPlan) == nil && len(cachedPlan.ImplementationTasks) > 0 {
+				if cachedPlan.PlanSHA256 == "" {
+					cachedPlan.PlanSHA256 = task.SynthesizedPlanHash
+				}
+				if task.State == domain.StateAnalyzing {
+					planTask, pErr := e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StatePlanning, "control_plane", nil)
+					if pErr != nil {
+						return task, nil, planAttempt, pErr
+					}
+					task = planTask
+				}
+				pl.CurrentStep = string(domain.StatePlanning)
+				pl.NextAction = "execute_worker"
+				_ = e.store.UpsertLedgers(ctx, *tl, *pl)
+				_, _ = e.store.SaveCheckpoint(ctx, domain.Checkpoint{
+					TaskID:      task.ID,
+					State:       domain.StatePlanning,
+					Step:        "execution_plan_ready",
+					BaselineSHA: task.BaselineCommit,
+				})
+				nextTask, err := e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateExecuting, "control_plane", nil)
+				if err != nil {
+					return task, nil, planAttempt, err
+				}
+				return nextTask, &cachedPlan, planAttempt, nil
+			}
+		}
+	}
+
 	attempt := task.ReworkCount + task.RetryCount + 1
 	res, err := e.coordinator.Run(ctx, proj, task, attempt)
 	if refreshed, gErr := e.store.GetTask(ctx, task.ID); gErr == nil {
 		task = refreshed
 	}
 	if err != nil {
-		return task, err
+		return task, nil, attempt, err
 	}
 
 	if res.Decision.Escalate {
@@ -777,7 +870,7 @@ func (e *Engine) runComplexAnalysisPhase(ctx context.Context, proj domain.Projec
 		if escErr == nil {
 			task = esc
 		}
-		return task, errors.New(res.Decision.Reason)
+		return task, nil, attempt, errors.New(res.Decision.Reason)
 	}
 
 	if res.Decision.SynthesizedPlan != nil {
@@ -797,8 +890,11 @@ func (e *Engine) runComplexAnalysisPhase(ctx context.Context, proj domain.Projec
 		BaselineSHA: task.BaselineCommit,
 	})
 
-	task, err = e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateExecuting, "control_plane", nil)
-	return task, err
+	nextTask, err := e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateExecuting, "control_plane", nil)
+	if err != nil {
+		return task, nil, attempt, err
+	}
+	return nextTask, res.Decision.SynthesizedPlan, attempt, nil
 }
 
 func (e *Engine) handleExecutionFailure(ctx context.Context, task domain.Task, tl *domain.TaskLedger, pl *domain.ProgressLedger, step, errMsg, diffHash string) {
@@ -937,6 +1033,7 @@ func (e *Engine) RequestRework(ctx context.Context, taskID, actor, reason string
 
 	_, err = e.store.TransitionTaskUnfenced(ctx, taskID, domain.StateReworkRequested, actor, reason, func(t *domain.Task) {
 		t.ReworkCount++
+		t.SynthesizedPlanHash = ""
 	})
 	if err != nil {
 		return domain.Task{}, err
@@ -957,9 +1054,13 @@ func (e *Engine) PauseTask(ctx context.Context, taskID, actor, reason string) (d
 	}
 	e.cancelActive(taskID)
 	prev := task.State
-	return e.store.TransitionTaskUnfenced(ctx, taskID, domain.StatePaused, actor, reason, func(t *domain.Task) {
+	paused, err := e.store.TransitionTaskUnfenced(ctx, taskID, domain.StatePaused, actor, reason, func(t *domain.Task) {
 		t.PrePauseState = prev
 	})
+	if err == nil {
+		_ = e.store.ResetParentInFlightChildren(ctx, taskID)
+	}
+	return paused, err
 }
 
 // ResumeTask unpauses a paused task back to QUEUED (or AWAITING_APPROVAL if paused there).
@@ -971,6 +1072,7 @@ func (e *Engine) ResumeTask(ctx context.Context, taskID, actor string) (domain.T
 	if task.State != domain.StatePaused {
 		return domain.Task{}, fmt.Errorf("task %s is not PAUSED (state=%s)", taskID, task.State)
 	}
+	_ = e.store.ResetParentInFlightChildren(ctx, taskID)
 	target := domain.StateQueued
 	if task.PrePauseState == domain.StateAwaitingApproval {
 		target = domain.StateAwaitingApproval
@@ -997,6 +1099,7 @@ func (e *Engine) CancelTask(ctx context.Context, taskID, actor, reason string) (
 		return domain.Task{}, err
 	}
 	e.cancelActive(taskID)
+	e.cancelParentChildren(ctx, taskID, actor, reason)
 	cancelled, err := e.store.TransitionTaskUnfenced(ctx, taskID, domain.StateCancelled, actor, reason, nil)
 	if err == nil {
 		e.cleanupTaskWorkspace(ctx, task)
@@ -1014,17 +1117,17 @@ func (e *Engine) cancelActive(taskID string) {
 }
 
 func (e *Engine) cleanupTaskWorkspace(ctx context.Context, task domain.Task) {
-	if task.WorkspacePath == "" {
-		return
+	if task.WorkspacePath != "" {
+		proj, err := e.store.GetProject(ctx, task.ProjectID)
+		repoPath := ""
+		if err == nil {
+			repoPath = proj.RepoPath
+		}
+		_ = e.compute.CleanupWorkspace(ctx, &provider.Workspace{
+			TaskID:   task.ID,
+			RepoPath: repoPath,
+			Path:     task.WorkspacePath,
+		})
 	}
-	proj, err := e.store.GetProject(ctx, task.ProjectID)
-	repoPath := ""
-	if err == nil {
-		repoPath = proj.RepoPath
-	}
-	_ = e.compute.CleanupWorkspace(ctx, &provider.Workspace{
-		TaskID:   task.ID,
-		RepoPath: repoPath,
-		Path:     task.WorkspacePath,
-	})
+	e.cleanupParentP3Artifacts(task.ID)
 }

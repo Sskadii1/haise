@@ -398,3 +398,155 @@ func TestAPIFailClosedAuthAndSecretRedaction(t *testing.T) {
 		t.Fatalf("expected secret patterns to be scrubbed in error response, got %q", errOut.Error)
 	}
 }
+
+func TestAPIP3PoolAndChildGraphEndpoints(t *testing.T) {
+	const token = "p3-api-secret"
+	srv, _, repoDir := setupAPIServer(t, token)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// Unauthenticated request to /api/v1/pool must fail closed with 401.
+	unauthResp, err := http.Get(ts.URL + "/api/v1/pool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated GET /api/v1/pool, got %d", unauthResp.StatusCode)
+	}
+
+	// Verify /api/v1/health contains P3 pool + sandbox_backends fields.
+	hResp, err := authedDo("GET", ts.URL+"/api/v1/health", token, nil)
+	if err != nil || hResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/health failed: resp=%v err=%v", hResp, err)
+	}
+	var healthOut map[string]any
+	_ = json.NewDecoder(hResp.Body).Decode(&healthOut)
+	_ = hResp.Body.Close()
+	if _, ok := healthOut["pool"]; !ok {
+		t.Fatalf("expected pool summary in /api/v1/health, got %+v", healthOut)
+	}
+	if _, ok := healthOut["sandbox_backends"]; !ok {
+		t.Fatalf("expected sandbox_backends in /api/v1/health, got %+v", healthOut)
+	}
+
+	// Verify GET /api/v1/pool decodes valid 4-slot PoolSnapshot.
+	pResp, err := authedDo("GET", ts.URL+"/api/v1/pool", token, nil)
+	if err != nil || pResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/pool failed: resp=%v err=%v", pResp, err)
+	}
+	var poolOut domain.PoolSnapshot
+	_ = json.NewDecoder(pResp.Body).Decode(&poolOut)
+	_ = pResp.Body.Close()
+	if len(poolOut.Slots) != 4 {
+		t.Fatalf("expected 4 logical worker slots in /api/v1/pool, got %d", len(poolOut.Slots))
+	}
+
+	// Register project and submit a complex Dual-Sublead task producing a multi-child DAG.
+	projBody, _ := json.Marshal(domain.Project{
+		Name:            "p3-api-graph",
+		RepoPath:        repoDir,
+		DefaultBranch:   "main",
+		RequireApproval: true,
+	})
+	resp, err := authedDo("POST", ts.URL+"/api/v1/projects", token, projBody)
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create project failed: resp=%v err=%v", resp, err)
+	}
+	var proj domain.Project
+	_ = json.NewDecoder(resp.Body).Decode(&proj)
+	_ = resp.Body.Close()
+
+	spec := `{
+		"summary": "Implement two independent modules via P3 children",
+		"files": [
+			{"path": "mod_a.txt", "content": "alpha\n"},
+			{"path": "mod_b.txt", "content": "beta\n"}
+		]
+	}`
+	taskBody, _ := json.Marshal(submitTaskReq{
+		ProjectID:          proj.ID,
+		Title:              "P3 API Child Graph Verification",
+		Complexity:         domain.ComplexityComplex,
+		ProviderID:         "mock",
+		SubleadAProviderID: "mock",
+		SubleadBProviderID: "mock",
+		RequireApproval:    true,
+		SpecPayload:        spec,
+	})
+	resp, err = authedDo("POST", ts.URL+"/api/v1/tasks", token, taskBody)
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("submit task failed: resp=%v err=%v", resp, err)
+	}
+	var submitted domain.Task
+	_ = json.NewDecoder(resp.Body).Decode(&submitted)
+	_ = resp.Body.Close()
+
+	deadline := time.Now().Add(45 * time.Second)
+	var current domain.Task
+	for time.Now().Before(deadline) {
+		r, err := authedDo("GET", ts.URL+"/api/v1/tasks/"+submitted.ID, token, nil)
+		if err == nil {
+			var detail struct {
+				Task domain.Task `json:"task"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&detail)
+			_ = r.Body.Close()
+			current = detail.Task
+			if current.State == domain.StateAwaitingApproval || domain.IsTerminal(current.State) {
+				break
+			}
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if current.State != domain.StateAwaitingApproval {
+		t.Fatalf("expected AWAITING_APPROVAL, got %s (err=%q)", current.State, current.ErrorMessage)
+	}
+
+	cResp, err := authedDo("GET", ts.URL+"/api/v1/tasks/"+submitted.ID+"/children", token, nil)
+	if err != nil || cResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /children failed: resp=%v err=%v", cResp, err)
+	}
+	var childGraph struct {
+		TaskID    string                           `json:"task_id"`
+		Children  []domain.ChildTask               `json:"children"`
+		Attempts  map[string][]domain.ChildAttempt `json:"attempts"`
+		Telemetry *domain.P3Telemetry              `json:"telemetry"`
+	}
+	_ = json.NewDecoder(cResp.Body).Decode(&childGraph)
+	_ = cResp.Body.Close()
+	if len(childGraph.Children) == 0 {
+		t.Fatalf("expected materialized child tasks in GET /children")
+	}
+	for _, ch := range childGraph.Children {
+		if ch.State != domain.ChildCompleted {
+			t.Fatalf("expected child %s COMPLETED, got %s", ch.PlanTaskID, ch.State)
+		}
+		if len(childGraph.Attempts[ch.ID]) == 0 {
+			t.Fatalf("expected child attempts recorded for %s", ch.ID)
+		}
+	}
+	if childGraph.Telemetry == nil || childGraph.Telemetry.CompletedChildren != len(childGraph.Children) {
+		t.Fatalf("expected valid P3 telemetry, got %+v", childGraph.Telemetry)
+	}
+
+	iResp, err := authedDo("GET", ts.URL+"/api/v1/tasks/"+submitted.ID+"/integration", token, nil)
+	if err != nil || iResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /integration failed: resp=%v err=%v", iResp, err)
+	}
+	var intOut struct {
+		TaskID     string                        `json:"task_id"`
+		Checkpoint *domain.IntegrationCheckpoint `json:"checkpoint"`
+		Queue      []domain.IntegrationItem      `json:"queue"`
+	}
+	_ = json.NewDecoder(iResp.Body).Decode(&intOut)
+	_ = iResp.Body.Close()
+	if intOut.Checkpoint == nil || len(intOut.Queue) != len(childGraph.Children) {
+		t.Fatalf("expected valid checkpoint and integration items, got %+v", intOut)
+	}
+	for _, it := range intOut.Queue {
+		if it.State != domain.IntegrationAccepted {
+			t.Fatalf("expected integration item ACCEPTED, got %s", it.State)
+		}
+	}
+}

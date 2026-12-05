@@ -305,6 +305,143 @@ func migrateV3(db *sql.DB) error {
 	return err
 }
 
+func migrateV4(db *sql.DB) error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS child_tasks (
+			id                         TEXT PRIMARY KEY,
+			parent_task_id             TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+			parent_attempt             INTEGER NOT NULL,
+			plan_task_id               TEXT NOT NULL,
+			title                      TEXT NOT NULL,
+			module                     TEXT NOT NULL DEFAULT '',
+			approved_plan_hash         TEXT NOT NULL,
+			baseline_commit            TEXT NOT NULL,
+			dependency_candidate_base  TEXT NOT NULL DEFAULT '',
+			expected_interfaces_json   TEXT NOT NULL DEFAULT '[]',
+			acceptance_criteria_json   TEXT NOT NULL DEFAULT '[]',
+			authorized_scope_json      TEXT NOT NULL DEFAULT '[]',
+			verify_command             TEXT NOT NULL DEFAULT '',
+			resource_request_json      TEXT NOT NULL DEFAULT '{}',
+			execution_permissions_json TEXT NOT NULL DEFAULT '{}',
+			provider_id                TEXT NOT NULL,
+			account_id                 TEXT NOT NULL DEFAULT '',
+			assigned_worker_id         TEXT NOT NULL DEFAULT '',
+			assigned_worker_role       TEXT NOT NULL DEFAULT '',
+			priority                   INTEGER NOT NULL DEFAULT 0,
+			max_retries                INTEGER NOT NULL DEFAULT 2,
+			retry_count                INTEGER NOT NULL DEFAULT 0,
+			max_rework_cycles          INTEGER NOT NULL DEFAULT 2,
+			rework_count               INTEGER NOT NULL DEFAULT 0,
+			budget_seconds             INTEGER NOT NULL DEFAULT 300,
+			state                      TEXT NOT NULL,
+			current_attempt            INTEGER NOT NULL DEFAULT 0,
+			lease_owner                TEXT NOT NULL DEFAULT '',
+			lease_token                INTEGER NOT NULL DEFAULT 0,
+			lease_expires_at           TEXT,
+			workspace_id               TEXT NOT NULL DEFAULT '',
+			workspace_path             TEXT NOT NULL DEFAULT '',
+			artifact_id                TEXT NOT NULL DEFAULT '',
+			artifact_hash              TEXT NOT NULL DEFAULT '',
+			diff_hash                  TEXT NOT NULL DEFAULT '',
+			integrated_commit          TEXT NOT NULL DEFAULT '',
+			result_json                TEXT NOT NULL DEFAULT '',
+			conflict_report_json       TEXT NOT NULL DEFAULT '',
+			rework_feedback_json       TEXT NOT NULL DEFAULT '[]',
+			mast_failure_code          TEXT NOT NULL DEFAULT '',
+			error_message              TEXT NOT NULL DEFAULT '',
+			queued_at                  TEXT,
+			started_at                 TEXT,
+			completed_at               TEXT,
+			created_at                 TEXT NOT NULL,
+			updated_at                 TEXT NOT NULL,
+			UNIQUE(parent_task_id, parent_attempt, plan_task_id)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_child_tasks_parent ON child_tasks(parent_task_id, parent_attempt, state);`,
+		`CREATE TABLE IF NOT EXISTS child_task_dependencies (
+			child_task_id      TEXT NOT NULL REFERENCES child_tasks(id) ON DELETE CASCADE,
+			depends_on_child_id TEXT NOT NULL REFERENCES child_tasks(id) ON DELETE CASCADE,
+			PRIMARY KEY (child_task_id, depends_on_child_id)
+		);`,
+		`CREATE TABLE IF NOT EXISTS child_attempts (
+			id                    TEXT PRIMARY KEY,
+			child_task_id         TEXT NOT NULL REFERENCES child_tasks(id) ON DELETE CASCADE,
+			parent_task_id        TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+			attempt_number        INTEGER NOT NULL,
+			worker_id             TEXT NOT NULL DEFAULT '',
+			worker_role           TEXT NOT NULL DEFAULT '',
+			provider_id           TEXT NOT NULL,
+			account_id            TEXT NOT NULL DEFAULT '',
+			node_id               TEXT NOT NULL DEFAULT '',
+			lease_token           INTEGER NOT NULL,
+			workspace_id          TEXT NOT NULL DEFAULT '',
+			workspace_path        TEXT NOT NULL DEFAULT '',
+			base_commit           TEXT NOT NULL DEFAULT '',
+			candidate_base_commit TEXT NOT NULL DEFAULT '',
+			status                TEXT NOT NULL,
+			exit_code             INTEGER NOT NULL DEFAULT 0,
+			diff_hash             TEXT NOT NULL DEFAULT '',
+			artifact_path         TEXT NOT NULL DEFAULT '',
+			artifact_hash         TEXT NOT NULL DEFAULT '',
+			changed_files_json    TEXT NOT NULL DEFAULT '[]',
+			result_json           TEXT NOT NULL DEFAULT '',
+			error_message         TEXT NOT NULL DEFAULT '',
+			observed_mem_bytes    INTEGER NOT NULL DEFAULT 0,
+			queue_wait_ms         INTEGER NOT NULL DEFAULT 0,
+			duration_ms           INTEGER NOT NULL DEFAULT 0,
+			started_at            TEXT NOT NULL,
+			completed_at          TEXT,
+			UNIQUE(child_task_id, attempt_number)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_child_attempts_child ON child_attempts(child_task_id, attempt_number DESC);`,
+		`CREATE TABLE IF NOT EXISTS integration_queue (
+			id                    TEXT PRIMARY KEY,
+			parent_task_id        TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+			child_task_id         TEXT NOT NULL REFERENCES child_tasks(id) ON DELETE CASCADE,
+			attempt_id            TEXT NOT NULL,
+			attempt_number        INTEGER NOT NULL,
+			lease_token           INTEGER NOT NULL,
+			approved_plan_hash    TEXT NOT NULL,
+			candidate_base_commit TEXT NOT NULL DEFAULT '',
+			integrated_commit     TEXT NOT NULL DEFAULT '',
+			artifact_path         TEXT NOT NULL,
+			artifact_hash         TEXT NOT NULL,
+			diff_hash             TEXT NOT NULL,
+			state                 TEXT NOT NULL,
+			conflict_report_json  TEXT NOT NULL DEFAULT '',
+			verification_ev_id    TEXT NOT NULL DEFAULT '',
+			created_at            TEXT NOT NULL,
+			updated_at            TEXT NOT NULL
+		);`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_integration_accepted_once ON integration_queue(child_task_id) WHERE state = 'ACCEPTED';`,
+		`CREATE INDEX IF NOT EXISTS idx_integration_parent ON integration_queue(parent_task_id, state, created_at ASC);`,
+		`CREATE TABLE IF NOT EXISTS integration_checkpoints (
+			parent_task_id               TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+			parent_attempt               INTEGER NOT NULL,
+			baseline_commit              TEXT NOT NULL,
+			candidate_commit             TEXT NOT NULL,
+			candidate_workspace          TEXT NOT NULL,
+			integrated_child_ids_json    TEXT NOT NULL DEFAULT '[]',
+			integrated_artifact_map_json TEXT NOT NULL DEFAULT '{}',
+			updated_at                   TEXT NOT NULL,
+			PRIMARY KEY (parent_task_id, parent_attempt)
+		);`,
+		`CREATE TABLE IF NOT EXISTS p3_telemetry (
+			parent_task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+			parent_attempt INTEGER NOT NULL,
+			telemetry_json TEXT NOT NULL,
+			updated_at     TEXT NOT NULL,
+			PRIMARY KEY (parent_task_id, parent_attempt)
+		);`,
+		`INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '4');`,
+	}
+	for _, s := range stmts {
+		if _, err := db.Exec(s); err != nil {
+			return fmt.Errorf("migrate v4: %w", err)
+		}
+	}
+	return nil
+}
+
 func ensureColumns(db *sql.DB, table string, cols []struct {
 	name string
 	ddl  string

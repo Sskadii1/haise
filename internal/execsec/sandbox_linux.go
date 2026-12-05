@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -242,10 +243,12 @@ func (l *LinuxNamespaceBackend) Probe(ctx context.Context) BackendStatus {
 	}
 
 	return BackendStatus{
-		Kind:            BackendLinuxNS,
-		Available:       true,
-		Readiness:       "READY",
-		IsolationDetail: "unshare(user,mount,uts,ipc,net,pid) + pivot_root + ro rootfs + non-root uid=65534 + no-new-privs + prlimit",
+		Kind:                    BackendLinuxNS,
+		Available:               true,
+		Readiness:               "READY",
+		IsolationDetail:         "unshare(user,mount,uts,ipc,net,pid) + pivot_root + ro rootfs + non-root uid=65534 + no-new-privs + prlimit",
+		AggregateLimitsEnforced: false,
+		LimitScopeNote:          "per-process prlimit (RLIMIT_DATA/CPU/FSIZE/NOFILE); aggregate tree memory/PID caps require cgroup v2 delegation or Docker",
 	}
 }
 
@@ -331,6 +334,31 @@ func (l *LinuxNamespaceBackend) executeInternal(ctx context.Context, resolved *R
 
 var stdGoCacheMu sync.Mutex
 
+func hashGoCompilerIdentity(goBin string) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte(goBin))
+	_, _ = h.Write([]byte{0})
+	if f, err := os.Open(goBin); err == nil {
+		_, _ = io.Copy(h, f)
+		_ = f.Close()
+	} else if st, statErr := os.Stat(goBin); statErr == nil {
+		_, _ = fmt.Fprintf(h, "%d:%d", st.Size(), st.ModTime().UnixNano())
+	}
+	return hex.EncodeToString(h.Sum(nil))[:12]
+}
+
+func isOwnedRealDir(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false
+	}
+	return st.Uid == uint32(os.Getuid())
+}
+
 func ensureGoStdlibCache(ctx context.Context, goBin string) string {
 	if strings.TrimSpace(goBin) == "" {
 		var err error
@@ -339,8 +367,7 @@ func ensureGoStdlibCache(ctx context.Context, goBin string) string {
 			return ""
 		}
 	}
-	sum := sha256.Sum256([]byte(goBin))
-	shortHash := hex.EncodeToString(sum[:])[:12]
+	shortHash := hashGoCompilerIdentity(goBin)
 
 	cacheParent := ""
 	if userCacheDir, err := os.UserCacheDir(); err == nil && strings.TrimSpace(userCacheDir) != "" {
@@ -354,13 +381,16 @@ func ensureGoStdlibCache(ctx context.Context, goBin string) string {
 	if err := os.Chmod(cacheParent, 0o700); err != nil {
 		return ""
 	}
-	if info, err := os.Lstat(cacheParent); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+	if !isOwnedRealDir(cacheParent) {
 		return ""
 	}
 
 	cacheDir := filepath.Join(cacheParent, "go-stdcache-v2-"+shortHash)
 	readyMarker := filepath.Join(cacheDir, ".ready")
 	if _, err := os.Stat(readyMarker); err == nil {
+		if !isOwnedRealDir(cacheDir) {
+			return ""
+		}
 		return cacheDir
 	}
 
@@ -368,6 +398,9 @@ func ensureGoStdlibCache(ctx context.Context, goBin string) string {
 	defer stdGoCacheMu.Unlock()
 
 	if _, err := os.Stat(readyMarker); err == nil {
+		if !isOwnedRealDir(cacheDir) {
+			return ""
+		}
 		return cacheDir
 	}
 
@@ -385,6 +418,9 @@ func ensureGoStdlibCache(ctx context.Context, goBin string) string {
 	}
 
 	if _, err := os.Stat(readyMarker); err == nil {
+		if !isOwnedRealDir(cacheDir) {
+			return ""
+		}
 		return cacheDir
 	}
 
