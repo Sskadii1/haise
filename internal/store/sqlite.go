@@ -31,6 +31,7 @@ var (
 	ErrImmutableSubmission  = errors.New("submission is immutable for this attempt and round")
 	ErrApprovalMismatch     = errors.New("approval binding does not match current commit or artifact hash")
 	ErrInvalidCommitment    = errors.New("invalid commitment hash or baseline commit")
+	ErrInvalidEvidence      = errors.New("invalid verification evidence record")
 )
 
 // SQLiteStore implements durable state persistence on top of SQLite WAL mode.
@@ -76,6 +77,10 @@ func OpenSQLite(dbPath string) (*SQLiteStore, error) {
 	if err := migrateV2(db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate v2: %w", err)
+	}
+	if err := migrateV3(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate v3: %w", err)
 	}
 
 	return &SQLiteStore{
@@ -879,6 +884,10 @@ func (s *SQLiteStore) RenewTaskLease(ctx context.Context, taskID string, leaseTo
 
 // SaveEvidenceFenced persists verification evidence only if leaseToken matches the task's current monotonic lease.
 func (s *SQLiteStore) SaveEvidenceFenced(ctx context.Context, leaseToken int64, ev domain.EvidenceRecord) (domain.EvidenceRecord, error) {
+	if ev.Blocked && ev.Verified {
+		return domain.EvidenceRecord{}, fmt.Errorf("%w: blocked execution cannot be recorded as verified", ErrInvalidEvidence)
+	}
+
 	now := s.now()
 	if ev.ID == "" {
 		ev.ID = "ev-" + uuid.NewString()[:8]
@@ -899,11 +908,22 @@ func (s *SQLiteStore) SaveEvidenceFenced(ctx context.Context, leaseToken int64, 
 		return domain.EvidenceRecord{}, ErrStaleLease
 	}
 
+	if ev.Attempt == 0 {
+		ev.Attempt = 1 + t.RetryCount + t.ReworkCount
+	}
+	if ev.LeaseToken == 0 {
+		ev.LeaseToken = leaseToken
+	}
+	if ev.PlanHash == "" {
+		ev.PlanHash = t.SynthesizedPlanHash
+	}
+
 	_, err = tx.ExecContext(
 		ctx,
-		`INSERT INTO evidence (id, task_id, step, commit_sha, artifact_hash, command, exit_code, stdout_excerpt, stderr_excerpt, duration_ms, verified, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		ev.ID, ev.TaskID, ev.Step, ev.CommitSHA, ev.ArtifactHash, ev.Command,
+		`INSERT INTO evidence (id, task_id, attempt, lease_token, plan_hash, operation_id, spec_sha256, execution_backend, blocked, step, commit_sha, artifact_hash, command, exit_code, stdout_excerpt, stderr_excerpt, duration_ms, verified, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		ev.ID, ev.TaskID, ev.Attempt, ev.LeaseToken, ev.PlanHash, ev.OperationID, ev.SpecSHA256, ev.ExecutionBackend, boolToInt(ev.Blocked),
+		ev.Step, ev.CommitSHA, ev.ArtifactHash, ev.Command,
 		ev.ExitCode, ev.StdoutExcerpt, ev.StderrExcerpt, ev.DurationMs, boolToInt(ev.Verified), formatTime(ev.CreatedAt),
 	)
 	if err != nil {
@@ -911,12 +931,19 @@ func (s *SQLiteStore) SaveEvidenceFenced(ctx context.Context, leaseToken int64, 
 	}
 
 	payload, _ := json.Marshal(map[string]any{
-		"evidence_id":   ev.ID,
-		"step":          ev.Step,
-		"commit_sha":    ev.CommitSHA,
-		"artifact_hash": ev.ArtifactHash,
-		"exit_code":     ev.ExitCode,
-		"verified":      ev.Verified,
+		"evidence_id":       ev.ID,
+		"attempt":           ev.Attempt,
+		"lease_token":       ev.LeaseToken,
+		"plan_hash":         ev.PlanHash,
+		"operation_id":      ev.OperationID,
+		"spec_sha256":       ev.SpecSHA256,
+		"execution_backend": ev.ExecutionBackend,
+		"blocked":           ev.Blocked,
+		"step":              ev.Step,
+		"commit_sha":        ev.CommitSHA,
+		"artifact_hash":     ev.ArtifactHash,
+		"exit_code":         ev.ExitCode,
+		"verified":          ev.Verified,
 	})
 	journalEv, err := appendEventTx(ctx, tx, domain.Event{
 		TaskID:      t.ID,
@@ -1074,7 +1101,8 @@ func (s *SQLiteStore) TransitionTaskUnfenced(ctx context.Context, taskID string,
 func (s *SQLiteStore) ListEvidence(ctx context.Context, taskID string) ([]domain.EvidenceRecord, error) {
 	rows, err := s.db.QueryContext(
 		ctx,
-		`SELECT id, task_id, step, commit_sha, artifact_hash, command, exit_code, stdout_excerpt, stderr_excerpt, duration_ms, verified, created_at
+		`SELECT id, task_id, attempt, lease_token, plan_hash, operation_id, spec_sha256, execution_backend, blocked,
+		        step, commit_sha, artifact_hash, command, exit_code, stdout_excerpt, stderr_excerpt, duration_ms, verified, created_at
 		 FROM evidence WHERE task_id = ? ORDER BY created_at ASC`,
 		taskID,
 	)
@@ -1086,14 +1114,16 @@ func (s *SQLiteStore) ListEvidence(ctx context.Context, taskID string) ([]domain
 	var out []domain.EvidenceRecord
 	for rows.Next() {
 		var ev domain.EvidenceRecord
-		var verifiedInt int
+		var verifiedInt, blockedInt int
 		var ts string
 		if err := rows.Scan(
-			&ev.ID, &ev.TaskID, &ev.Step, &ev.CommitSHA, &ev.ArtifactHash, &ev.Command,
+			&ev.ID, &ev.TaskID, &ev.Attempt, &ev.LeaseToken, &ev.PlanHash, &ev.OperationID, &ev.SpecSHA256, &ev.ExecutionBackend, &blockedInt,
+			&ev.Step, &ev.CommitSHA, &ev.ArtifactHash, &ev.Command,
 			&ev.ExitCode, &ev.StdoutExcerpt, &ev.StderrExcerpt, &ev.DurationMs, &verifiedInt, &ts,
 		); err != nil {
 			return nil, err
 		}
+		ev.Blocked = blockedInt != 0
 		ev.Verified = verifiedInt != 0
 		t, err := parseTime(ts)
 		if err != nil {

@@ -5,11 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"os/exec"
 	"path"
 	"strings"
 
 	"github.com/Sskadii1/haise/internal/domain"
+	"github.com/Sskadii1/haise/internal/provider"
 )
 
 // ValidationSummary aggregates deterministic provenance and semantic conflict results across claims.
@@ -198,7 +198,7 @@ func validateSingleRef(
 		return
 	}
 
-	cmd := exec.CommandContext(ctx, "git", "-C", repoPath, "show", baselineCommit+":"+cleanRel)
+	cmd := provider.NewHardenedGitCmd(ctx, repoPath, "show", baselineCommit+":"+cleanRel)
 	contentBytes, err := cmd.Output()
 	if err != nil {
 		ref.VerifiedStatus = ProvenanceFabricated
@@ -272,7 +272,12 @@ func ReconcileCrossRoundClaims(
 	// Apply explicit verification outcomes first: deterministic command execution supersedes static citation.
 	for _, out := range reqOutcomes {
 		if c, ok := claimsByID[out.TargetClaimID]; ok && c.Status != ClaimRefuted {
-			if out.MatchedExpected {
+			if out.Blocked {
+				if c.Status == ClaimSupported || c.Status == "" {
+					c.Status = ClaimInconclusive
+				}
+				c.ValidatedBy = "verification_blocked:" + out.EvidenceID
+			} else if out.MatchedExpected {
 				c.Status = ClaimSupported
 				c.ValidatedBy = "deterministic_verification:" + out.EvidenceID
 			} else {
@@ -362,10 +367,11 @@ func ReconcileCrossRoundClaims(
 	return sum
 }
 
-// VerificationOutcome records whether a VerificationRequest matched its expected command result.
+// VerificationOutcome records whether a VerificationRequest matched its expected command result or was blocked by policy.
 type VerificationOutcome struct {
 	RequestID       string
 	TargetClaimID   string
 	EvidenceID      string
 	MatchedExpected bool
+	Blocked         bool
 }

@@ -26,7 +26,7 @@ import (
 	"github.com/Sskadii1/haise/internal/store"
 )
 
-const version = "0.2.0-p2"
+const version = "0.2.5-p25"
 
 func defaultDataDir() string {
 	if v := os.Getenv("HAISE_DATA_DIR"); v != "" {
@@ -174,6 +174,14 @@ func cmdDoctor(args []string) error {
 		fmt.Println("GPU: none detected")
 	}
 
+	fmt.Println("\nSandbox Isolation Backends:")
+	for _, s := range report.Sandboxes {
+		detail := s.IsolationDetail
+		if !s.Available && s.BlockerReason != "" {
+			detail = s.BlockerReason
+		}
+		fmt.Printf("  %-12s %-15s %s\n", s.Kind, s.Readiness, detail)
+	}
 	fmt.Println("\nLocal Toolchains:")
 	for _, t := range report.Toolchains {
 		fmt.Printf("  %-12s %-15s %s\n", t.ID, t.Readiness, t.Detail)

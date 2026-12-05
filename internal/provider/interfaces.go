@@ -3,6 +3,8 @@ package provider
 import (
 	"context"
 	"time"
+
+	"github.com/Sskadii1/haise/internal/execsec"
 )
 
 // ReadinessState classifies provider or external CLI availability honestly.
@@ -13,6 +15,7 @@ const (
 	ReadinessConfigBlocker   ReadinessState = "CONFIG_BLOCKER"
 	ReadinessAuthBlocker     ReadinessState = "AUTH_BLOCKER"
 	ReadinessResourceBlocker ReadinessState = "RESOURCE_BLOCKER"
+	ReadinessSandboxBlocker  ReadinessState = "SANDBOX_BLOCKER"
 )
 
 // CapabilityStatus describes probed availability and capabilities of a provider or tool.
@@ -117,11 +120,25 @@ type ExecResult struct {
 }
 
 // ComputeProvider abstracts hardware discovery, workspace isolation, execution, and cleanup.
+// ProviderProcessSpec describes a direct host execution for an authenticated external CLI provider with scoped credentials.
+type ProviderProcessSpec struct {
+	ProviderID string
+	WorkDir    string
+	Binary     string
+	Argv       []string
+	Timeout    time.Duration
+}
+
+// ComputeProvider abstracts local, containerized, and remote node execution backends.
 type ComputeProvider interface {
 	ID() string
+	WorkRoot() string
 	DiscoverHardware(ctx context.Context) (*HardwareProfile, error)
+	SandboxStatus(ctx context.Context) []execsec.BackendStatus
 	CreateWorkspace(ctx context.Context, spec WorkspaceSpec) (*Workspace, error)
 	RunCommand(ctx context.Context, spec ExecSpec) (*ExecResult, error)
+	RunSandboxed(ctx context.Context, req execsec.ExecutionRequest) (*execsec.ExecutionResult, error)
+	RunProviderProcess(ctx context.Context, spec ProviderProcessSpec) (*ExecResult, error)
 	DiffWorkspace(ctx context.Context, ws *Workspace) (diffText string, headSHA string, diffSHA256 string, err error)
 	CleanupWorkspace(ctx context.Context, ws *Workspace) error
 }

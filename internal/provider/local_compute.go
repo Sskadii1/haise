@@ -16,26 +16,46 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/Sskadii1/haise/internal/execsec"
 )
 
-// LocalComputeProvider executes isolated git worktrees and process-group-bounded commands locally.
+// LocalComputeProvider executes isolated git worktrees, sandboxed verification commands, and scoped provider processes.
 type LocalComputeProvider struct {
-	id         string
-	nodeID     string
-	workRoot   string
+	id       string
+	nodeID   string
+	workRoot string
+	runner   *execsec.Runner
 }
 
-// NewLocalComputeProvider initializes a local compute adapter rooted under dataDir/workspaces.
+// NewLocalComputeProvider initializes a local compute adapter rooted under dataDir/workspaces with real sandbox backends.
 func NewLocalComputeProvider(nodeID, dataDir string) *LocalComputeProvider {
+	return NewLocalComputeProviderWithSandbox(nodeID, dataDir, execsec.NewDefaultRunner())
+}
+
+// NewLocalComputeProviderWithSandbox initializes a local compute adapter with an injected execsec.Runner.
+func NewLocalComputeProviderWithSandbox(nodeID, dataDir string, runner *execsec.Runner) *LocalComputeProvider {
+	if runner == nil {
+		runner = execsec.NewDefaultRunner()
+	}
 	return &LocalComputeProvider{
 		id:       "local-compute",
 		nodeID:   nodeID,
 		workRoot: filepath.Join(dataDir, "workspaces"),
+		runner:   runner,
 	}
 }
 
 func (l *LocalComputeProvider) ID() string {
 	return l.id
+}
+
+func (l *LocalComputeProvider) WorkRoot() string {
+	return l.workRoot
+}
+
+func (l *LocalComputeProvider) SandboxStatus(ctx context.Context) []execsec.BackendStatus {
+	return l.runner.Status(ctx)
 }
 
 // DiscoverHardware inspects real CPU, RAM, process RSS, and optional GPU state on Linux.
@@ -130,9 +150,31 @@ func ReadSelfRSSBytes() uint64 {
 	return 0
 }
 
+// NewHardenedGitCmd builds a git command configured to ignore untrusted repo hooks, fsmonitor, and ext:: helpers with minimal env.
+func NewHardenedGitCmd(ctx context.Context, dir string, args ...string) *exec.Cmd {
+	fullArgs := append([]string{
+		"-c", "core.fsmonitor=false",
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "protocol.ext.allow=never",
+	}, args...)
+	cmd := exec.CommandContext(ctx, "git", fullArgs...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	cmd.Env = []string{
+		"PATH=/usr/local/go/bin:/usr/bin:/bin",
+		"HOME=/tmp",
+		"LANG=C.UTF-8",
+		"LC_ALL=C.UTF-8",
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_CONFIG_NOSYSTEM=1",
+	}
+	return cmd
+}
+
 // ResolveBaselineCommit reads the exact HEAD commit SHA of repoPath.
 func ResolveBaselineCommit(ctx context.Context, repoPath string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", "-C", repoPath, "rev-parse", "HEAD")
+	cmd := NewHardenedGitCmd(ctx, repoPath, "rev-parse", "HEAD")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("git rev-parse HEAD failed in %s: %v (%s)", repoPath, err, strings.TrimSpace(string(out)))
@@ -161,11 +203,11 @@ func (l *LocalComputeProvider) CreateWorkspace(ctx context.Context, spec Workspa
 	wsPath := filepath.Join(l.workRoot, wsName)
 	// Ensure stale leftover worktree path is cleaned before creation.
 	if _, err := os.Stat(wsPath); err == nil {
-		_ = exec.CommandContext(ctx, "git", "-C", spec.RepoPath, "worktree", "remove", "--force", wsPath).Run()
+		_ = NewHardenedGitCmd(ctx, spec.RepoPath, "worktree", "remove", "--force", wsPath).Run()
 		_ = os.RemoveAll(wsPath)
 	}
 
-	cmd := exec.CommandContext(ctx, "git", "-C", spec.RepoPath, "worktree", "add", "--detach", wsPath, baseline)
+	cmd := NewHardenedGitCmd(ctx, spec.RepoPath, "worktree", "add", "--detach", wsPath, baseline)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("git worktree add failed: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
@@ -179,12 +221,81 @@ func (l *LocalComputeProvider) CreateWorkspace(ctx context.Context, spec Workspa
 	}, nil
 }
 
-// RunCommand executes a shell command inside a fresh OS process group and kills the full
-// process tree on context cancellation or timeout.
+// RunSandboxed validates req under haise.exec.v1 policy and runs inside an isolated sandbox without host fallback.
+func (l *LocalComputeProvider) RunSandboxed(ctx context.Context, req execsec.ExecutionRequest) (*execsec.ExecutionResult, error) {
+	if req.Version == "" {
+		req.Version = execsec.ContractVersion
+	}
+	if strings.TrimSpace(req.WorkspaceRoot) == "" {
+		req.WorkspaceRoot = req.WorkDir
+	}
+	return l.runner.Run(ctx, req)
+}
+
+// RunCommand routes restricted legacy verification command strings through haise.exec.v1 without shell interpolation.
 func (l *LocalComputeProvider) RunCommand(ctx context.Context, spec ExecSpec) (*ExecResult, error) {
 	if strings.TrimSpace(spec.Command) == "" {
 		return nil, errors.New("command must not be empty")
 	}
+	op, args, err := execsec.ParseLegacyVerificationCommand(spec.Command)
+	if err != nil {
+		return nil, err
+	}
+	var envMap map[string]string
+	if len(spec.Env) > 0 {
+		envMap = make(map[string]string, len(spec.Env))
+		for _, kv := range spec.Env {
+			idx := strings.IndexByte(kv, '=')
+			if idx <= 0 {
+				return nil, fmt.Errorf("%w: malformed env entry %q", execsec.ErrPolicyDenied, kv)
+			}
+			envMap[kv[:idx]] = kv[idx+1:]
+		}
+	}
+	res, runErr := l.RunSandboxed(ctx, execsec.ExecutionRequest{
+		Version:           execsec.ContractVersion,
+		OperationID:       op,
+		Args:              args,
+		WorkDir:           spec.WorkDir,
+		WorkspaceRoot:     spec.WorkDir,
+		TrustClass:        execsec.TrustUntrustedRepo,
+		NetworkPolicy:     execsec.NetworkNone,
+		ReadOnlyWorkspace: true,
+		Timeout:           spec.Timeout,
+		EnvOverrides:      envMap,
+		AllowNonZero:      true,
+	})
+	if res == nil {
+		return nil, runErr
+	}
+	out := &ExecResult{
+		Command:    res.DisplayCommand,
+		ExitCode:   res.ExitCode,
+		Stdout:     res.Stdout,
+		Stderr:     res.Stderr,
+		TimedOut:   res.TimedOut,
+		DurationMs: res.Duration.Milliseconds(),
+	}
+	if errors.Is(runErr, execsec.ErrPolicyDenied) || errors.Is(runErr, execsec.ErrSandboxBlocker) || errors.Is(runErr, execsec.ErrPathTraversal) {
+		return out, runErr
+	}
+	return out, nil
+}
+
+// RunProviderProcess executes an authenticated intelligence CLI directly (no shell) with provider-scoped credentials.
+func (l *LocalComputeProvider) RunProviderProcess(ctx context.Context, spec ProviderProcessSpec) (*ExecResult, error) {
+	if strings.TrimSpace(spec.Binary) == "" {
+		return nil, errors.New("provider binary must not be empty")
+	}
+	_, canonWork, _, err := execsec.ValidateWorkspacePath(spec.WorkDir, spec.WorkDir)
+	if err != nil {
+		return nil, err
+	}
+	binPath, err := exec.LookPath(spec.Binary)
+	if err != nil {
+		return nil, fmt.Errorf("provider binary %q unavailable: %w", spec.Binary, err)
+	}
+
 	runCtx := ctx
 	var cancel context.CancelFunc
 	if spec.Timeout > 0 {
@@ -193,21 +304,20 @@ func (l *LocalComputeProvider) RunCommand(ctx context.Context, spec ExecSpec) (*
 	}
 
 	start := time.Now()
-	cmd := exec.Command("sh", "-lc", spec.Command)
-	cmd.Dir = spec.WorkDir
-	if len(spec.Env) > 0 {
-		cmd.Env = append(os.Environ(), spec.Env...)
-	}
+	cmd := exec.Command(binPath, spec.Argv...)
+	cmd.Dir = canonWork
+	cmd.Env = execsec.BuildProviderEnv(spec.ProviderID, os.Environ())
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = 500 * time.Millisecond
 
 	var stdoutBuf, stderrBuf cappedBuffer
-	stdoutBuf.limit = 32 * 1024
-	stderrBuf.limit = 32 * 1024
+	stdoutBuf.limit = 64 * 1024
+	stderrBuf.limit = 64 * 1024
 	cmd.Stdout = &stdoutBuf
 	cmd.Stderr = &stderrBuf
 
 	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("start command: %w", err)
+		return nil, fmt.Errorf("start provider process: %w", err)
 	}
 	pgid := cmd.Process.Pid
 
@@ -223,7 +333,6 @@ func (l *LocalComputeProvider) RunCommand(ctx context.Context, spec ExecSpec) (*
 	case waitErr = <-waitCh:
 	case <-runCtx.Done():
 		timedOut = errors.Is(runCtx.Err(), context.DeadlineExceeded)
-		// Send SIGTERM to the entire process group, then SIGKILL if still alive.
 		_ = syscall.Kill(-pgid, syscall.SIGTERM)
 		select {
 		case waitErr = <-waitCh:
@@ -244,7 +353,7 @@ func (l *LocalComputeProvider) RunCommand(ctx context.Context, spec ExecSpec) (*
 	}
 
 	res := &ExecResult{
-		Command:    spec.Command,
+		Command:    binPath,
 		ExitCode:   exitCode,
 		Stdout:     stdoutBuf.String(),
 		Stderr:     stderrBuf.String(),
@@ -263,17 +372,17 @@ func (l *LocalComputeProvider) DiffWorkspace(ctx context.Context, ws *Workspace)
 		return "", "", "", errors.New("workspace is required")
 	}
 	// Mark untracked files with intent-to-add so git diff captures new files cleanly.
-	_ = exec.CommandContext(ctx, "git", "-C", ws.Path, "add", "-N", ".").Run()
+	_ = NewHardenedGitCmd(ctx, ws.Path, "add", "-N", ".").Run()
 
 	targetRef := ws.BaselineSHA
 	if targetRef == "" {
 		targetRef = "HEAD"
 	}
-	diffOut, err := exec.CommandContext(ctx, "git", "-C", ws.Path, "diff", targetRef).CombinedOutput()
+	diffOut, err := NewHardenedGitCmd(ctx, ws.Path, "diff", targetRef).CombinedOutput()
 	if err != nil {
 		return "", "", "", fmt.Errorf("git diff failed: %v (%s)", err, strings.TrimSpace(string(diffOut)))
 	}
-	headOut, err := exec.CommandContext(ctx, "git", "-C", ws.Path, "rev-parse", "HEAD").CombinedOutput()
+	headOut, err := NewHardenedGitCmd(ctx, ws.Path, "rev-parse", "HEAD").CombinedOutput()
 	if err != nil {
 		return "", "", "", fmt.Errorf("git rev-parse HEAD failed: %v", err)
 	}
@@ -288,8 +397,8 @@ func (l *LocalComputeProvider) CleanupWorkspace(ctx context.Context, ws *Workspa
 		return nil
 	}
 	if ws.RepoPath != "" {
-		_ = exec.CommandContext(ctx, "git", "-C", ws.RepoPath, "worktree", "remove", "--force", ws.Path).Run()
-		_ = exec.CommandContext(ctx, "git", "-C", ws.RepoPath, "worktree", "prune").Run()
+		_ = NewHardenedGitCmd(ctx, ws.RepoPath, "worktree", "remove", "--force", ws.Path).Run()
+		_ = NewHardenedGitCmd(ctx, ws.RepoPath, "worktree", "prune").Run()
 	}
 	return os.RemoveAll(ws.Path)
 }

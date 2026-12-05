@@ -135,7 +135,7 @@ func TestEndToEndApprovalAndReworkLifecycle(t *testing.T) {
 	}
 	eng.Wake()
 
-	awaiting := waitForState(t, st, task.ID, domain.StateAwaitingApproval, 15*time.Second)
+	awaiting := waitForState(t, st, task.ID, domain.StateAwaitingApproval, 45*time.Second)
 
 	// Verify blinded Sublead hypotheses were revealed.
 	hyps, err := st.ListHypotheses(ctx, task.ID)
@@ -200,6 +200,18 @@ func TestEngineMASTHaltsRepeatedVerificationFailures(t *testing.T) {
 	}()
 
 	repoDir := setupSampleGoRepo(t)
+	if err := os.WriteFile(filepath.Join(repoDir, "fail_test.go"), []byte("package demo\n\nimport \"testing\"\n\nfunc TestDeterministicFail(t *testing.T) {\n\tt.Fatal(\"deterministic failure\")\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range [][]string{
+		{"git", "-C", repoDir, "add", "fail_test.go"},
+		{"git", "-C", repoDir, "commit", "-m", "add deterministic fail test"},
+	} {
+		if out, err := exec.Command(c[0], c[1:]...).CombinedOutput(); err != nil {
+			t.Fatalf("%v failed: %v (%s)", c, err, string(out))
+		}
+	}
+
 	proj, err := st.CreateProject(ctx, domain.Project{
 		Name:     "fail-demo",
 		RepoPath: repoDir,
@@ -213,7 +225,7 @@ func TestEngineMASTHaltsRepeatedVerificationFailures(t *testing.T) {
 		ProjectID:       proj.ID,
 		Title:           "Failing loop test",
 		ProviderID:      "mock",
-		VerifyCommand:   "echo deterministic failure >&2; exit 2",
+		VerifyCommand:   "go test -run TestDeterministicFail ./...",
 		MaxRetries:      10,
 		MaxReworkCycles: 10,
 		BudgetSeconds:   30,
@@ -223,7 +235,7 @@ func TestEngineMASTHaltsRepeatedVerificationFailures(t *testing.T) {
 	}
 	eng.Wake()
 
-	esc := waitForState(t, st, task.ID, domain.StateEscalated, 15*time.Second)
+	esc := waitForState(t, st, task.ID, domain.StateEscalated, 20*time.Second)
 	if esc.MASTFailureCode != string(mast.CodeStepRepetition) {
 		t.Fatalf("expected FM-1.3_STEP_REPETITION escalation, got %q", esc.MASTFailureCode)
 	}
@@ -260,6 +272,18 @@ func TestEnginePauseResumeAndCancelActiveTask(t *testing.T) {
 	}()
 
 	repoDir := setupSampleGoRepo(t)
+	if err := os.WriteFile(filepath.Join(repoDir, "slow_test.go"), []byte("package demo\n\nimport (\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestSlowCancel(t *testing.T) {\n\ttime.Sleep(15 * time.Second)\n}\n\nfunc TestSlowPause(t *testing.T) {\n\ttime.Sleep(1200 * time.Millisecond)\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range [][]string{
+		{"git", "-C", repoDir, "add", "slow_test.go"},
+		{"git", "-C", repoDir, "commit", "-m", "add slow verify tests"},
+	} {
+		if out, err := exec.Command(c[0], c[1:]...).CombinedOutput(); err != nil {
+			t.Fatalf("%v failed: %v (%s)", c, err, string(out))
+		}
+	}
+
 	proj, err := st.CreateProject(ctx, domain.Project{
 		Name:     "cancel-pause-demo",
 		RepoPath: repoDir,
@@ -273,7 +297,7 @@ func TestEnginePauseResumeAndCancelActiveTask(t *testing.T) {
 		ProjectID:     proj.ID,
 		Title:         "Slow verify cancel test",
 		ProviderID:    "mock",
-		VerifyCommand: "sleep 15",
+		VerifyCommand: "go test -run TestSlowCancel ./...",
 		BudgetSeconds: 30,
 	}, nil)
 	if err != nil {
@@ -281,7 +305,7 @@ func TestEnginePauseResumeAndCancelActiveTask(t *testing.T) {
 	}
 	eng.Wake()
 
-	verifying := waitForState(t, st, slowTask.ID, domain.StateVerifying, 10*time.Second)
+	verifying := waitForState(t, st, slowTask.ID, domain.StateVerifying, 15*time.Second)
 	wsPath := verifying.WorkspacePath
 	if wsPath == "" {
 		t.Fatalf("expected non-empty workspace path while verifying")
@@ -292,7 +316,7 @@ func TestEnginePauseResumeAndCancelActiveTask(t *testing.T) {
 		t.Fatalf("expected CANCELLED, got %+v err=%v", cancelled, err)
 	}
 	// Worktree directory must be removed after cancellation.
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, statErr := os.Stat(wsPath); os.IsNotExist(statErr) {
 			break
@@ -308,7 +332,7 @@ func TestEnginePauseResumeAndCancelActiveTask(t *testing.T) {
 		ProjectID:       proj.ID,
 		Title:           "Pause and resume test",
 		ProviderID:      "mock",
-		VerifyCommand:   "sleep 1",
+		VerifyCommand:   "go test -run TestSlowPause ./...",
 		RequireApproval: false,
 		BudgetSeconds:   30,
 	}, nil)
@@ -316,7 +340,7 @@ func TestEnginePauseResumeAndCancelActiveTask(t *testing.T) {
 		t.Fatal(err)
 	}
 	eng.Wake()
-	_ = waitForState(t, st, pauseTask.ID, domain.StateVerifying, 10*time.Second)
+	_ = waitForState(t, st, pauseTask.ID, domain.StateVerifying, 15*time.Second)
 
 	paused, err := eng.PauseTask(ctx, pauseTask.ID, "operator", "hold briefly")
 	if err != nil || paused.State != domain.StatePaused {
@@ -325,7 +349,7 @@ func TestEnginePauseResumeAndCancelActiveTask(t *testing.T) {
 	if _, err := eng.ResumeTask(ctx, pauseTask.ID, "operator"); err != nil {
 		t.Fatalf("ResumeTask failed: %v", err)
 	}
-	completed := waitForState(t, st, pauseTask.ID, domain.StateCompleted, 10*time.Second)
+	completed := waitForState(t, st, pauseTask.ID, domain.StateCompleted, 20*time.Second)
 	if completed.State != domain.StateCompleted {
 		t.Fatalf("expected COMPLETED after resume, got %s", completed.State)
 	}

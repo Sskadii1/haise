@@ -5,23 +5,28 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/Sskadii1/haise/internal/execsec"
 )
 
-// DoctorReport summarizes actual discovered environment toolchains, upstream CLIs, and blockers.
+// DoctorReport summarizes actual discovered environment toolchains, sandbox isolation backends, upstream CLIs, and blockers.
 type DoctorReport struct {
-	CheckedAt      time.Time          `json:"checked_at"`
-	Hardware       *HardwareProfile   `json:"hardware"`
-	Toolchains     []CapabilityStatus `json:"toolchains"`
-	UpstreamTools  []CapabilityStatus `json:"upstream_tools"`
-	Providers      []CapabilityStatus `json:"providers"`
+	CheckedAt     time.Time               `json:"checked_at"`
+	Hardware      *HardwareProfile        `json:"hardware"`
+	Sandboxes     []execsec.BackendStatus `json:"sandboxes"`
+	Toolchains    []CapabilityStatus      `json:"toolchains"`
+	UpstreamTools []CapabilityStatus      `json:"upstream_tools"`
+	Providers     []CapabilityStatus      `json:"providers"`
 }
 
-// RunDoctor executes live probes against local toolchains, external upstream binaries, and registered providers.
+// RunDoctor executes live probes against local toolchains, sandboxes, external upstream binaries, and registered providers.
 func RunDoctor(ctx context.Context, compute ComputeProvider, providers []IntelligenceProvider) (*DoctorReport, error) {
 	hw, err := compute.DiscoverHardware(ctx)
 	if err != nil {
 		return nil, err
 	}
+
+	sandboxes := compute.SandboxStatus(ctx)
 
 	localBins := []string{"git", "go", "rustc", "cargo", "python3", "node", "docker", "gh", "tmux", "jq", "sqlite3"}
 	var toolchains []CapabilityStatus
@@ -61,6 +66,7 @@ func RunDoctor(ctx context.Context, compute ComputeProvider, providers []Intelli
 	return &DoctorReport{
 		CheckedAt:     time.Now().UTC(),
 		Hardware:      hw,
+		Sandboxes:     sandboxes,
 		Toolchains:    toolchains,
 		UpstreamTools: upstream,
 		Providers:     provStatuses,

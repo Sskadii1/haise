@@ -6,8 +6,8 @@
 2. **Resource-Constrained First (8GB Legion Target):** Pure-Go embedded SQLite (`modernc.org/sqlite`) in WAL mode (`synchronous=FULL`, single writer pool) replaces external database servers (Dolt/Postgres/Redis).
 3. **Orthogonal Abstractions:**
    - `IntelligenceProvider` (`internal/provider/interfaces.go`) handles reasoning/coding turns independently from hardware.
-   - `ComputeProvider` (`internal/provider/interfaces.go`) handles hardware discovery, isolated Git worktrees, process-group execution (`Setpgid`), SHA-256 diff capture, and cleanup.
-4. **Deterministic Governance Over LLM Judgment:** Policy checks (`internal/policy`), MAST taxonomy guards (`internal/mast`), and the task state machine (`internal/domain`) are enforced in Go code and cannot be overridden by model outputs or Shadow-Mode Supervisors.
+   - `ComputeProvider` (`internal/provider/interfaces.go`) handles hardware discovery, isolated Git worktrees (`NewHardenedGitCmd`), sandboxed verification execution (`RunSandboxed` via `internal/execsec`), direct-argv provider process launching (`RunProviderProcess` with `BuildProviderEnv`), `Setpgid` cleanup, SHA-256 diff capture, and cleanup.
+4. **Deterministic Governance Over LLM Judgment:** Policy checks (`internal/policy`), execution policy (`internal/execsec`), MAST taxonomy guards (`internal/mast`), and the task state machine (`internal/domain`) are enforced in Go code and cannot be overridden by model outputs or Shadow-Mode Supervisors.
 5. **Single Domain -> Dual Projections:** Both the `haise` CLI (`cmd/haise`) and HTTP/SSE API (`internal/api`) project over the same `controlplane.Engine` and `store.SQLiteStore` core.
 
 ---
@@ -28,19 +28,20 @@
   │         └─────────┬─────────┘           │
   │                   ▼                     │
   │   controlplane.Engine (Bounded Pool)    │
-  │   ├── debate (Peer Sublead A/B & DAG)   │
-  │   ├── policy (Bind, Auth, Scopes, Gate) │
-  │   ├── mast   (FM-1.1, 1.3, 3.1, 3.2)    │
-  │   ├── redact (Literals & Token Regexes) │
-  │   └── store.SQLiteStore (WAL + v2 Fence)│
+  │   ├── debate  (Peer Sublead A/B & DAG)  │
+  │   ├── execsec (haise.exec.v1 + Sandbox) │
+  │   ├── policy  (Bind, Auth, Scopes, Gate)│
+  │   ├── mast    (FM-1.1, 1.3, 3.1, 3.2)   │
+  │   ├── redact  (Literals & Token Regexes)│
+  │   └── store.SQLiteStore (WAL + v3 Fence)│
   └─────────┬───────────────────┬───────────┘
             │                   │
             ▼                   ▼
-  IntelligenceProvider    ComputeProvider
-  - mock (deterministic)  - local-compute (git worktree + Setpgid)
-  - cli-codex (codex)     - [P4] remote-node (Tailscale)
-  - cli-antigravity (agy) - [P5] colab-cli (ephemeral CPU/GPU)
-  - cli-copilot (copilot)
+  IntelligenceProvider    ComputeProvider + execsec
+  - mock (symlink-safe)   - local-compute (worktree + NewHardenedGitCmd)
+  - cli-codex (direct argv) - docker (fail-closed OCI; SANDBOX_BLOCKER if unset)
+  - cli-antigravity         - linux-ns (unshare+pivot_root+ro+netns+uid65534)
+  - cli-copilot             - [P4] remote-node / [P5] colab-cli
 ```
 
 ---

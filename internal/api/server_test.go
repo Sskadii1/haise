@@ -161,7 +161,7 @@ func TestSSEReconnectReplayAndTaskWorkflow(t *testing.T) {
 	_ = resp.Body.Close()
 
 	// Wait for AWAITING_APPROVAL.
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(45 * time.Second)
 	for time.Now().Before(deadline) {
 		r, err := authedDo("GET", ts.URL+"/api/v1/tasks/"+task.ID, token, nil)
 		if err == nil {
@@ -258,7 +258,7 @@ func TestAPIDebateEndpointAndBoundApprovalMismatch(t *testing.T) {
 	_ = resp.Body.Close()
 
 	var current domain.Task
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(45 * time.Second)
 	for time.Now().Before(deadline) {
 		r, err := authedDo("GET", ts.URL+"/api/v1/tasks/"+submitted.ID, token, nil)
 		if err == nil {
