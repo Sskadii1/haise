@@ -122,6 +122,11 @@ func (s *SQLiteStore) now() time.Time {
 	return fn().UTC()
 }
 
+// Now returns the authoritative store clock time (overridable via SetNowFunc in tests).
+func (s *SQLiteStore) Now() time.Time {
+	return s.now()
+}
+
 // Close closes the underlying SQLite connection and subscriber channels.
 func (s *SQLiteStore) Close() error {
 	s.mu.Lock()

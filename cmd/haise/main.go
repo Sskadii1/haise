@@ -24,9 +24,10 @@ import (
 	"github.com/Sskadii1/haise/internal/policy"
 	"github.com/Sskadii1/haise/internal/provider"
 	"github.com/Sskadii1/haise/internal/store"
+	"github.com/Sskadii1/haise/internal/transport"
 )
 
-const version = "0.3.0-p3"
+const version = "0.4.0-p4a"
 
 func defaultDataDir() string {
 	if v := os.Getenv("HAISE_DATA_DIR"); v != "" {
@@ -118,6 +119,8 @@ func main() {
 		err = cmdTask(os.Args[2:])
 	case "node":
 		err = cmdNode(os.Args[2:])
+	case "pki":
+		err = cmdPKI(os.Args[2:])
 	case "help", "-h", "--help":
 		printUsage()
 	default:
@@ -137,12 +140,13 @@ func printUsage() {
 Usage:
   haise version
   haise doctor [--json] [--data-dir DIR]
-  haise serve [--listen 127.0.0.1:8372] [--data-dir DIR] [--workers 2] [--node-role control_plane] [--auth-token TOKEN]
+  haise serve [--listen 127.0.0.1:8372] [--data-dir DIR] [--workers 2] [--local-workers -1] [--heartbeat-timeout 20s] [--tls-cert CRT --tls-key KEY]
   haise status [--api URL] [--data-dir DIR] [--token TOKEN]
   haise pool [--api URL] [--data-dir DIR] [--token TOKEN]
   haise project <add|list> [flags]
   haise task <submit|list|show|diff|evidence|debate|graph|approve|reject|rework|pause|resume|cancel> [flags]
-  haise node list [--api URL] [--data-dir DIR] [--token TOKEN]
+  haise node <enroll-token|enroll|run|list|inspect|drain|resume|quarantine|revoke|rotate-token|policy> [flags]
+  haise pki generate --dir DIR [--hosts 127.0.0.1,localhost] [--clients worker-1]
 `)
 }
 
@@ -257,18 +261,27 @@ func cmdDoctor(args []string) error {
 
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	listenAddr := fs.String("listen", "127.0.0.1:8372", "HTTP listen address (loopback or Tailscale 100.64.0.0/10)")
+	listenAddr := fs.String("listen", "127.0.0.1:8372", "HTTP/HTTPS listen address (loopback or Tailscale 100.64.0.0/10)")
 	dataDir := fs.String("data-dir", defaultDataDir(), "persistent data directory")
-	workers := fs.Int("workers", 2, "maximum concurrent P3 coding workers (1..4, bounded by ResourceGovernor)")
+	workers := fs.Int("workers", 2, "maximum cluster-wide concurrent coding workers (1..4)")
+	localWorkers := fs.Int("local-workers", -1, "local control-plane worker slots (-1=use --workers, 0=remote-only)")
 	nodeRole := fs.String("node-role", string(domain.NodeRoleControlPlane), "node role (control_plane | worker)")
 	nodeName := fs.String("node-name", "", "logical node name")
-	authToken := fs.String("auth-token", defaultToken(), "bearer token for API/SSE requests")
+	authToken := fs.String("auth-token", defaultToken(), "bearer token for operator API/SSE requests")
 	leaseTTL := fs.Duration("lease-ttl", 30*time.Second, "task lease TTL")
+	hbTimeout := fs.Duration("heartbeat-timeout", 20*time.Second, "remote node heartbeat timeout before offline/reclaim")
+	reqAgg := fs.Bool("require-aggregate-limits", false, "require cgroup v2 or container aggregate limits on all workers")
+	tlsCert := fs.String("tls-cert", "", "path to TLS 1.3 server certificate PEM")
+	tlsKey := fs.String("tls-key", "", "path to TLS 1.3 server private key PEM")
+	tlsClientCA := fs.String("tls-client-ca", "", "optional client CA PEM for mutual TLS")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if *workers < 1 || *workers > 4 {
 		return fmt.Errorf("--workers must be between 1 and 4, got %d", *workers)
+	}
+	if *localWorkers > *workers {
+		return fmt.Errorf("--local-workers (%d) cannot exceed --workers (%d)", *localWorkers, *workers)
 	}
 
 	resolvedToken, tokenFile, generated, err := ensureOrLoadAuthToken(*dataDir, *authToken, true)
@@ -279,6 +292,18 @@ func cmdServe(args []string) error {
 		return err
 	}
 
+	var tlsCfgErr error
+	var srvTLS *http.Server
+	_ = srvTLS
+	useTLS := *tlsCert != "" || *tlsKey != ""
+	var tlsConfigReady bool
+	if useTLS {
+		if _, tlsCfgErr = transport.BuildServerTLSConfig(*tlsCert, *tlsKey, *tlsClientCA); tlsCfgErr != nil {
+			return tlsCfgErr
+		}
+		tlsConfigReady = true
+	}
+
 	dbPath := filepath.Join(*dataDir, "haise.db")
 	st, err := store.OpenSQLite(dbPath)
 	if err != nil {
@@ -286,17 +311,32 @@ func cmdServe(args []string) error {
 	}
 	defer func() { _ = st.Close() }()
 
+	reqLocal := *workers
+	disableLocal := false
+	explicitZero := false
+	if *localWorkers == 0 {
+		reqLocal = 0
+		disableLocal = true
+		explicitZero = true
+	} else if *localWorkers > 0 {
+		reqLocal = *localWorkers
+	}
+
 	nodeID := "node-" + *nodeRole
 	compute := provider.NewLocalComputeProvider(nodeID, *dataDir)
 	eng, err := controlplane.NewEngine(controlplane.Config{
-		DataDir:          *dataDir,
-		NodeID:           nodeID,
-		NodeName:         *nodeName,
-		NodeRole:         domain.NodeRole(*nodeRole),
-		MaxWorkers:       *workers,
-		RequestedWorkers: *workers,
-		LeaseTTL:         *leaseTTL,
-		PollInterval:     250 * time.Millisecond,
+		DataDir:                *dataDir,
+		NodeID:                 nodeID,
+		NodeName:               *nodeName,
+		NodeRole:               domain.NodeRole(*nodeRole),
+		MaxWorkers:             *workers,
+		RequestedWorkers:       reqLocal,
+		GovernorExplicitZero:   explicitZero,
+		DisableLocalWorkers:    disableLocal,
+		HeartbeatTimeout:       *hbTimeout,
+		RequireAggregateLimits: *reqAgg,
+		LeaseTTL:               *leaseTTL,
+		PollInterval:           250 * time.Millisecond,
 	}, st, compute, buildProviders(compute))
 	if err != nil {
 		return err
@@ -315,6 +355,15 @@ func cmdServe(args []string) error {
 		Handler:           srv,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	scheme := "http"
+	if tlsConfigReady {
+		tlsCfg, err := transport.BuildServerTLSConfig(*tlsCert, *tlsKey, *tlsClientCA)
+		if err != nil {
+			return err
+		}
+		httpSrv.TLSConfig = tlsCfg
+		scheme = "https"
+	}
 
 	tokNote := "explicit/env"
 	if tokenFile != "" {
@@ -327,10 +376,16 @@ func cmdServe(args []string) error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		fmt.Printf("HAISE control plane listening on http://%s (data: %s, workers: %d, role: %s, auth: %s)\n",
-			*listenAddr, *dataDir, *workers, *nodeRole, tokNote)
-		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
+		fmt.Printf("HAISE control plane listening on %s://%s (data: %s, workers: %d, local_workers: %d, role: %s, auth: %s)\n",
+			scheme, *listenAddr, *dataDir, *workers, reqLocal, *nodeRole, tokNote)
+		var serveErr error
+		if tlsConfigReady {
+			serveErr = httpSrv.ListenAndServeTLS("", "")
+		} else {
+			serveErr = httpSrv.ListenAndServe()
+		}
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			errCh <- serveErr
 		}
 		close(errCh)
 	}()
@@ -367,7 +422,14 @@ func apiDo(method, apiURL, token, path string, body any, out any) error {
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	client := &http.Client{Timeout: 15 * time.Second}
+	tlsCfg, err := transport.BuildClientTLSConfig(os.Getenv("HAISE_CA_CERT"), os.Getenv("HAISE_CLIENT_CERT"), os.Getenv("HAISE_CLIENT_KEY"), "")
+	if err != nil {
+		return err
+	}
+	client := &http.Client{
+		Timeout:   15 * time.Second,
+		Transport: &http.Transport{TLSClientConfig: tlsCfg},
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -767,28 +829,4 @@ func parseTaskIDAndFlags(fs *flag.FlagSet, args []string) (string, error) {
 		return "", nil
 	}
 	return pos[0], nil
-}
-
-func cmdNode(args []string) error {
-	if len(args) < 1 || args[0] != "list" {
-		return errors.New("usage: haise node list [--api URL] [--data-dir DIR]")
-	}
-	fs := flag.NewFlagSet("node list", flag.ContinueOnError)
-	apiURL := fs.String("api", defaultAPIURL(), "control plane URL")
-	dataDir := fs.String("data-dir", defaultDataDir(), "persistent data directory")
-	token := fs.String("token", defaultToken(), "bearer auth token")
-	if err := fs.Parse(args[1:]); err != nil {
-		return err
-	}
-	resolvedTok, _, _, err := ensureOrLoadAuthToken(*dataDir, *token, false)
-	if err != nil {
-		return err
-	}
-	var nodes []domain.NodeInfo
-	if err := apiDo("GET", *apiURL, resolvedTok, "/api/v1/nodes", nil, &nodes); err != nil {
-		return err
-	}
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", "  ")
-	return enc.Encode(nodes)
 }

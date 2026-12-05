@@ -115,19 +115,70 @@ async function refreshProjects() {
 }
 
 async function refreshNodes() {
-  const nodes = await api('/api/v1/nodes');
+  let snap = null;
+  try {
+    snap = await api('/api/v1/cluster');
+  } catch {
+    const legacy = await api('/api/v1/nodes');
+    snap = { nodes: legacy, online_nodes: legacy.filter(x => x.status === 'online').length, global_active_workers: 0, global_max_workers: 4, active_assignments: [] };
+  }
+  const nodes = snap.nodes || [];
+  const badge = document.getElementById('clusterSummaryBadge');
+  if (badge) {
+    badge.textContent = `${snap.online_nodes || 0}/${nodes.length} online • ${snap.global_active_workers || 0}/${snap.global_max_workers || 4} active`;
+  }
   const el = document.getElementById('nodeList');
   if (!nodes.length) {
     el.innerHTML = '<div class="muted">No registered nodes.</div>';
-    return;
+  } else {
+    el.innerHTML = nodes.map(n => {
+      const tel = n.telemetry || {};
+      const pol = n.authorized_policy || {};
+      const cpu = tel.cpu_cores || n.capabilities?.cpu_cores || n.capabilities?.cpu || '?';
+      const ram = tel.avail_ram_mb && tel.total_ram_mb ? `${tel.avail_ram_mb}/${tel.total_ram_mb} MB` : `${n.capabilities?.ram_mb || '?'} MB`;
+      const sbx = tel.primary_sandbox || n.capabilities?.sandbox || 'unknown';
+      const agg = tel.aggregate_limits_enforced ? 'cgroup-agg=true' : 'cgroup-agg=false';
+      const maxW = pol.max_workers !== undefined ? `max_workers=${pol.max_workers}` : 'unbounded-local';
+      let actions = '';
+      if (n.role !== 'control_plane' && n.status !== 'revoked') {
+        if (n.status === 'draining' || n.status === 'quarantined') {
+          actions += `<button class="btn btn-ok btn-sm" onclick="nodeAction('${escapeHtml(n.id)}','resume')">Resume</button>`;
+        } else {
+          actions += `<button class="btn btn-warn btn-sm" onclick="nodeAction('${escapeHtml(n.id)}','drain')">Drain</button>`;
+        }
+        actions += `<button class="btn btn-secondary btn-sm" onclick="nodeAction('${escapeHtml(n.id)}','quarantine')">Quarantine</button>`;
+        actions += `<button class="btn btn-danger btn-sm" onclick="nodeAction('${escapeHtml(n.id)}','revoke')">Revoke</button>`;
+      }
+      return `
+        <div class="kv-box">
+          <div class="kv-label">${escapeHtml(n.role)} &bull; <span class="state-badge">${escapeHtml(n.status)}</span></div>
+          <div class="kv-val"><strong>${escapeHtml(n.name)}</strong> (${escapeHtml(n.id)})</div>
+          <div class="muted">Epoch ${n.lease_epoch} &bull; ${escapeHtml(cpu)} CPU &bull; RAM ${escapeHtml(ram)}</div>
+          <div class="muted">${escapeHtml(sbx)} &bull; ${agg} &bull; ${escapeHtml(maxW)}</div>
+          ${actions ? `<div>${actions}</div>` : ''}
+        </div>
+      `;
+    }).join('');
   }
-  el.innerHTML = nodes.map(n => `
-    <div class="kv-box">
-      <div class="kv-label">${escapeHtml(n.role)} &bull; ${escapeHtml(n.status)}</div>
-      <div class="kv-val"><strong>${escapeHtml(n.name)}</strong> (${escapeHtml(n.id)})</div>
-      <div class="muted">Epoch ${n.lease_epoch} &bull; ${escapeHtml(n.capabilities?.cpu_cores || '?')} CPU / ${escapeHtml(n.capabilities?.ram_mb || '?')} MB</div>
-    </div>
-  `).join('');
+  const asgEl = document.getElementById('clusterAssignmentsList');
+  if (asgEl) {
+    const asgs = snap.active_assignments || [];
+    asgEl.innerHTML = asgs.length
+      ? asgs.map(a => `<div class="event-row">Assignment ${escapeHtml(a.id)} &rarr; node=${escapeHtml(a.node_id)} child=${escapeHtml(a.plan_task_id)} att#${a.attempt_number} [${escapeHtml(a.state)}] lease=${a.lease_token}</div>`).join('')
+      : '<div class="muted">No active distributed assignments.</div>';
+  }
+}
+
+async function nodeAction(nodeId, action) {
+  let reason = `${action} via dashboard`;
+  if (['quarantine', 'revoke'].includes(action)) {
+    reason = prompt(`Reason to ${action} node ${nodeId}:`) || reason;
+  }
+  await api(`/api/v1/cluster/nodes/${encodeURIComponent(nodeId)}/${action}`, {
+    method: 'POST',
+    body: JSON.stringify({ actor: 'mobile_operator', reason }),
+  });
+  await refreshNodes();
 }
 
 async function refreshTasks() {
@@ -380,6 +431,7 @@ function connectSSE() {
     refreshTasks();
     refreshHealth();
     refreshPool();
+    refreshNodes();
   };
 
   for (const evType of [
@@ -388,7 +440,11 @@ function connectSSE() {
     'debate.round_completed','debate.plan_synthesized','supervisor.shadow_evaluated','task.recovered',
     'p3.graph_materialized','p3.child_admitted','p3.admission_deferred',
     'p3.child_started','p3.child_state_changed','p3.child_recovered','p3.child_blocked',
-    'p3.integration_queued','p3.child_integrated','p3.integration_conflict'
+    'p3.integration_queued','p3.child_integrated','p3.integration_conflict',
+    'p4.enrollment_token_created','p4.node_enrolled','p4.node_policy_updated',
+    'p4.node_status_changed','p4.node_offline','p4.node_revoked','p4.node_token_rotated',
+    'p4.assignment_created','p4.assignment_progress','p4.artifact_received',
+    'p4.assignment_completed','p4.assignment_failed','p4.assignment_expired','p4.assignment_recovered'
   ]) {
     eventSource.addEventListener(evType, handleEvent);
   }
@@ -458,5 +514,5 @@ document.getElementById('taskForm').onsubmit = async (e) => {
 (async () => {
   await Promise.all([refreshHealth(), refreshPool(), refreshProjects(), refreshNodes(), refreshTasks()]);
   connectSSE();
-  setInterval(() => { refreshHealth(); refreshPool(); }, 10000);
+  setInterval(() => { refreshHealth(); refreshPool(); refreshNodes(); }, 10000);
 })();

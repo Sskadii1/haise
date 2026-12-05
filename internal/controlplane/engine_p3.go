@@ -23,19 +23,21 @@ import (
 )
 
 type p3ChildConfig struct {
-	Priority        *int              `json:"priority,omitempty"`
-	MemoryMB        int64             `json:"memory_mb,omitempty"`
-	CPUMilli        int64             `json:"cpu_milli,omitempty"`
-	DiskMB          int64             `json:"disk_mb,omitempty"`
-	WorkloadClass   string            `json:"workload_class,omitempty"`
-	ProviderID      string            `json:"provider_id,omitempty"`
-	AccountID       string            `json:"account_id,omitempty"`
-	ReadOnly        *bool             `json:"read_only,omitempty"`
-	AllowNetwork    *bool             `json:"allow_network,omitempty"`
-	MaxRetries      *int              `json:"max_retries,omitempty"`
-	MaxReworkCycles *int              `json:"max_rework_cycles,omitempty"`
-	BudgetSeconds   int               `json:"budget_seconds,omitempty"`
-	WorkerRole      domain.WorkerRole `json:"worker_role,omitempty"`
+	Priority               *int              `json:"priority,omitempty"`
+	MemoryMB               int64             `json:"memory_mb,omitempty"`
+	CPUMilli               int64             `json:"cpu_milli,omitempty"`
+	DiskMB                 int64             `json:"disk_mb,omitempty"`
+	WorkloadClass          string            `json:"workload_class,omitempty"`
+	ProviderID             string            `json:"provider_id,omitempty"`
+	AccountID              string            `json:"account_id,omitempty"`
+	TargetNodeID           string            `json:"target_node_id,omitempty"`
+	ReadOnly               *bool             `json:"read_only,omitempty"`
+	AllowNetwork           *bool             `json:"allow_network,omitempty"`
+	RequireAggregateLimits *bool             `json:"require_aggregate_limits,omitempty"`
+	MaxRetries             *int              `json:"max_retries,omitempty"`
+	MaxReworkCycles        *int              `json:"max_rework_cycles,omitempty"`
+	BudgetSeconds          int               `json:"budget_seconds,omitempty"`
+	WorkerRole             domain.WorkerRole `json:"worker_role,omitempty"`
 }
 
 type p3SpecDirectives struct {
@@ -120,6 +122,8 @@ func buildChildTasksFromPlan(task domain.Task, plan *debate.SynthesizedEngineeri
 			}
 		}
 
+		var targetNodeID string
+		var reqAggLimits bool
 		if cc, ok := dirs.ChildConfigs[pt.ID]; ok {
 			if cc.Priority != nil {
 				prio = *cc.Priority
@@ -129,6 +133,12 @@ func buildChildTasksFromPlan(task domain.Task, plan *debate.SynthesizedEngineeri
 			}
 			if cc.AllowNetwork != nil {
 				allowNet = *cc.AllowNetwork
+			}
+			if cc.RequireAggregateLimits != nil {
+				reqAggLimits = *cc.RequireAggregateLimits
+			}
+			if cc.TargetNodeID != "" {
+				targetNodeID = cc.TargetNodeID
 			}
 			if cc.ProviderID != "" {
 				provID = cc.ProviderID
@@ -187,11 +197,13 @@ func buildChildTasksFromPlan(task domain.Task, plan *debate.SynthesizedEngineeri
 			VerifyCommand:      pt.VerificationCmd,
 			ResourceRequest:    resReq,
 			ExecutionPermissions: domain.ExecutionPermissions{
-				ReadOnly:           readOnly,
-				AllowNetwork:       allowNet,
-				RequireContainment: true,
-				RequireSandbox:     true,
+				ReadOnly:               readOnly,
+				AllowNetwork:           allowNet,
+				RequireContainment:     true,
+				RequireSandbox:         true,
+				RequireAggregateLimits: reqAggLimits,
 			},
+			TargetNodeID:       targetNodeID,
 			ProviderID:         provID,
 			AccountID:          acctID,
 			AssignedWorkerRole: role,
@@ -229,6 +241,7 @@ func (e *Engine) primarySandboxBackendName(ctx context.Context) string {
 }
 
 func (e *Engine) cancelParentChildren(ctx context.Context, parentTaskID, actor, reason string) {
+	_ = e.store.CancelAssignmentsForParent(ctx, parentTaskID, reason)
 	children, err := e.store.ListChildTasks(ctx, parentTaskID, 0)
 	if err != nil {
 		return
@@ -283,6 +296,11 @@ func (e *Engine) executeP3Workflow(
 	}
 
 	specs := buildChildTasksFromPlan(task, plan, parentAttempt)
+	if e.cfg.RequireAggregateLimits {
+		for i := range specs {
+			specs[i].ExecutionPermissions.RequireAggregateLimits = true
+		}
+	}
 	if _, err := e.store.MaterializeChildGraph(ctx, task.ID, parentAttempt, specs); err != nil {
 		_, _ = e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateFailed, "control_plane", func(t *domain.Task) {
 			t.MASTFailureCode = string(mast.CodeSpecViolation)
@@ -323,6 +341,8 @@ func (e *Engine) executeP3Workflow(
 		default:
 		}
 	}
+	e.registerP3Wake(task.ID, signalWake)
+	defer e.unregisterP3Wake(task.ID)
 
 	lastDeferEmit := make(map[string]time.Time)
 	pollInterval := e.cfg.PollInterval
@@ -357,6 +377,9 @@ func (e *Engine) executeP3Workflow(
 	for {
 		if ctx.Err() != nil {
 			break
+		}
+		if e.cluster != nil {
+			_ = e.cluster.SweepLiveness(ctx)
 		}
 
 		// Verify parent task lease & non-terminal status before scheduling more children.
@@ -487,6 +510,11 @@ func (e *Engine) executeP3Workflow(
 			return ready[i].ID < ready[j].ID
 		})
 
+		globalCap := e.cfg.MaxWorkers
+		if globalCap <= 0 || globalCap > 4 {
+			globalCap = 4
+		}
+
 		for _, child := range ready {
 			if ctx.Err() != nil {
 				break
@@ -498,6 +526,19 @@ func (e *Engine) executeP3Workflow(
 				})
 				signalWake()
 				continue
+			}
+
+			// Remote-only mode (--local-workers=0) or pinned to a non-local registered node: leave QUEUED for pull polling.
+			if e.cfg.DisableLocalWorkers {
+				continue
+			}
+			if child.TargetNodeID != "" && child.TargetNodeID != e.cfg.NodeID && child.TargetNodeID != e.cfg.NodeName {
+				continue
+			}
+
+			localRunning, remoteRunning, _ := e.store.CountGlobalActiveWorkers(ctx)
+			if localRunning+remoteRunning >= globalCap {
+				break
 			}
 
 			role := child.AssignedWorkerRole

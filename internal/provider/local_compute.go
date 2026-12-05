@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -22,10 +23,12 @@ import (
 
 // LocalComputeProvider executes isolated git worktrees, sandboxed verification commands, and scoped provider processes.
 type LocalComputeProvider struct {
-	id       string
-	nodeID   string
-	workRoot string
-	runner   *execsec.Runner
+	id        string
+	nodeID    string
+	workRoot  string
+	runner    *execsec.Runner
+	repoMu    sync.Mutex
+	repoLocks map[string]*sync.Mutex
 }
 
 // NewLocalComputeProvider initializes a local compute adapter rooted under dataDir/workspaces with real sandbox backends.
@@ -39,11 +42,27 @@ func NewLocalComputeProviderWithSandbox(nodeID, dataDir string, runner *execsec.
 		runner = execsec.NewDefaultRunner()
 	}
 	return &LocalComputeProvider{
-		id:       "local-compute",
-		nodeID:   nodeID,
-		workRoot: filepath.Join(dataDir, "workspaces"),
-		runner:   runner,
+		id:        "local-compute",
+		nodeID:    nodeID,
+		workRoot:  filepath.Join(dataDir, "workspaces"),
+		runner:    runner,
+		repoLocks: make(map[string]*sync.Mutex),
 	}
+}
+
+func (l *LocalComputeProvider) repoLock(repoPath string) *sync.Mutex {
+	clean := filepath.Clean(repoPath)
+	l.repoMu.Lock()
+	defer l.repoMu.Unlock()
+	if l.repoLocks == nil {
+		l.repoLocks = make(map[string]*sync.Mutex)
+	}
+	lk, ok := l.repoLocks[clean]
+	if !ok {
+		lk = &sync.Mutex{}
+		l.repoLocks[clean] = lk
+	}
+	return lk
 }
 
 func (l *LocalComputeProvider) ID() string {
@@ -190,6 +209,10 @@ func (l *LocalComputeProvider) CreateWorkspace(ctx context.Context, spec Workspa
 	if err := os.MkdirAll(l.workRoot, 0o755); err != nil {
 		return nil, fmt.Errorf("mkdir workRoot: %w", err)
 	}
+	lk := l.repoLock(spec.RepoPath)
+	lk.Lock()
+	defer lk.Unlock()
+
 	baseline := spec.BaselineSHA
 	if baseline == "" {
 		var err error
@@ -397,8 +420,11 @@ func (l *LocalComputeProvider) CleanupWorkspace(ctx context.Context, ws *Workspa
 		return nil
 	}
 	if ws.RepoPath != "" {
+		lk := l.repoLock(ws.RepoPath)
+		lk.Lock()
 		_ = NewHardenedGitCmd(ctx, ws.RepoPath, "worktree", "remove", "--force", ws.Path).Run()
 		_ = NewHardenedGitCmd(ctx, ws.RepoPath, "worktree", "prune").Run()
+		lk.Unlock()
 	}
 	return os.RemoveAll(ws.Path)
 }
