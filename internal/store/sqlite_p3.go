@@ -1319,28 +1319,61 @@ func (s *SQLiteStore) InvalidatePendingApprovals(ctx context.Context, taskID, re
 }
 
 func (s *SQLiteStore) recoverP3InFlight(ctx context.Context, localOwnerPrefix string, now time.Time) error {
+	return s.recoverP3InFlightScoped(ctx, "", localOwnerPrefix, true, now)
+}
+
+// ResetParentInFlightChildren safely rolls in-flight child tasks and integration queue entries for parentTaskID
+// back to durable QUEUED/AWAITING_INTEGRATION states with bumped lease tokens (used by PauseTask).
+func (s *SQLiteStore) ResetParentInFlightChildren(ctx context.Context, parentTaskID string) error {
+	if strings.TrimSpace(parentTaskID) == "" {
+		return nil
+	}
+	return s.recoverP3InFlightScoped(ctx, parentTaskID, "", false, s.now())
+}
+
+func (s *SQLiteStore) recoverP3InFlightScoped(ctx context.Context, parentTaskID, localOwnerPrefix string, checkLeaseOwner bool, now time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// 1. Reset any integration_queue items that were mid-apply/mid-verify when the process crashed.
-	if _, err := tx.ExecContext(
-		ctx,
-		`UPDATE integration_queue SET state = ?, updated_at = ? WHERE state IN (?, ?)`,
-		string(domain.IntegrationQueued), formatTime(now),
-		string(domain.IntegrationIntegrating), string(domain.IntegrationVerifying),
-	); err != nil {
-		return err
+	// 1. Reset any integration_queue items that were mid-apply/mid-verify when interrupted.
+	if parentTaskID != "" {
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE integration_queue SET state = ?, updated_at = ? WHERE parent_task_id = ? AND state IN (?, ?)`,
+			string(domain.IntegrationQueued), formatTime(now), parentTaskID,
+			string(domain.IntegrationIntegrating), string(domain.IntegrationVerifying),
+		); err != nil {
+			return err
+		}
+	} else {
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE integration_queue SET state = ?, updated_at = ? WHERE state IN (?, ?)`,
+			string(domain.IntegrationQueued), formatTime(now),
+			string(domain.IntegrationIntegrating), string(domain.IntegrationVerifying),
+		); err != nil {
+			return err
+		}
 	}
 
-	// 2. Scan active child tasks and recover expired/local leases back to durable queued/awaiting states with bumped fence tokens.
-	rows, err := tx.QueryContext(
-		ctx,
-		`SELECT `+childTaskSelectCols+` FROM child_tasks WHERE state IN (?, ?, ?, ?)`,
-		string(domain.ChildRunning), string(domain.ChildVerifying), string(domain.ChildIntegrating), string(domain.ChildRetrying),
-	)
+	// 2. Scan active child tasks and recover back to durable queued/awaiting states with bumped fence tokens.
+	query := `SELECT ` + childTaskSelectCols + ` FROM child_tasks WHERE state IN (?, ?, ?, ?, ?, ?)`
+	args := []any{
+		string(domain.ChildRunning),
+		string(domain.ChildVerifying),
+		string(domain.ChildIntegrating),
+		string(domain.ChildAwaitingIntegration),
+		string(domain.ChildRetrying),
+		string(domain.ChildReworkRequired),
+	}
+	if parentTaskID != "" {
+		query += ` AND parent_task_id = ?`
+		args = append(args, parentTaskID)
+	}
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -1350,6 +1383,10 @@ func (s *SQLiteStore) recoverP3InFlight(ctx context.Context, localOwnerPrefix st
 		if err != nil {
 			_ = rows.Close()
 			return err
+		}
+		if !checkLeaseOwner {
+			toRecover = append(toRecover, c)
+			continue
 		}
 		expired := c.LeaseExpiresAt == nil || !c.LeaseExpiresAt.After(now)
 		ownedLocally := localOwnerPrefix != "" && strings.HasPrefix(c.LeaseOwner, localOwnerPrefix)
@@ -1374,13 +1411,20 @@ func (s *SQLiteStore) recoverP3InFlight(ctx context.Context, localOwnerPrefix st
 		c.LeaseExpiresAt = nil
 		c.UpdatedAt = now
 		switch prevState {
-		case domain.ChildIntegrating:
+		case domain.ChildAwaitingIntegration, domain.ChildIntegrating:
 			c.State = domain.ChildAwaitingIntegration
+			if _, err := tx.ExecContext(
+				ctx,
+				`UPDATE integration_queue SET lease_token = ?, updated_at = ? WHERE child_task_id = ? AND state = ?`,
+				c.LeaseToken, formatTime(now), c.ID, string(domain.IntegrationQueued),
+			); err != nil {
+				return err
+			}
 		default:
 			c.State = domain.ChildQueued
 			_, _ = tx.ExecContext(
 				ctx,
-				`UPDATE child_attempts SET status = 'CANCELLED', error_message = 'interrupted by control-plane restart', completed_at = ? WHERE child_task_id = ? AND status = 'RUNNING'`,
+				`UPDATE child_attempts SET status = 'CANCELLED', error_message = 'interrupted by control-plane pause or restart', completed_at = ? WHERE child_task_id = ? AND status = 'RUNNING'`,
 				formatTime(now), c.ID,
 			)
 		}

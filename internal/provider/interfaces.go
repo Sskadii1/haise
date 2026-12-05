@@ -33,6 +33,7 @@ type CapabilityStatus struct {
 type TurnInput struct {
 	TaskID                string
 	ChildTaskID           string
+	PlanTaskID            string
 	AgentRole             string
 	WorkerRole            string
 	Phase                 string // worker_execution | sublead_analysis | sublead_debate

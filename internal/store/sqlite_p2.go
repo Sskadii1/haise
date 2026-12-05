@@ -374,6 +374,26 @@ func (s *SQLiteStore) GetLatestSynthesizedPlan(ctx context.Context, taskID strin
 	return planJSON, decisionJSON, planSHA256, valInt != 0, nil
 }
 
+// GetValidatedSynthesizedPlanByHash retrieves a validated synthesized plan by task ID and plan SHA-256 hash.
+func (s *SQLiteStore) GetValidatedSynthesizedPlanByHash(ctx context.Context, taskID, planSHA256 string) (attempt int, planJSON string, err error) {
+	if planSHA256 == "" {
+		return 0, "", ErrNotFound
+	}
+	err = s.db.QueryRowContext(
+		ctx,
+		`SELECT attempt, plan_json
+		 FROM synthesized_plans WHERE task_id = ? AND plan_sha256 = ? AND validated = 1 ORDER BY attempt DESC LIMIT 1`,
+		taskID, planSHA256,
+	).Scan(&attempt, &planJSON)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, "", ErrNotFound
+		}
+		return 0, "", err
+	}
+	return attempt, planJSON, nil
+}
+
 // UpsertDebateTelemetry persists structured P2 research telemetry for an attempt.
 func (s *SQLiteStore) UpsertDebateTelemetry(ctx context.Context, taskID string, attempt int, telemetryJSON string) error {
 	now := s.now()
