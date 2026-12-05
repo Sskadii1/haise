@@ -1,7 +1,7 @@
 # HAISE V9 Project Memory & Milestone Log
 
 ## Current Status Summary
-- **Active Branch:** `feat/haise-p4-distributed-cluster` (Checkpoints 1 `bfea74d0`, 2 `299d0196`, 3 `093b4820`, stacked on `feat/haise-p3-elastic-workers` @ `e051c9c403771f9a585d51464c0b701c9ad03afc`; Draft PRs #1–#4 open and unmerged; Stacked Draft PR #5 created at Checkpoint 4; `main` untouched at `c7e84a2270080e8663cc4269876d90dc160f27ab`)
+- **Active Branch:** `feat/haise-p4-distributed-cluster` (Checkpoints 1 `bfea74d0`, 2 `299d0196`, 3 `093b4820`, 4 `26b7a6aa`, stacked on `feat/haise-p3-elastic-workers` @ `e051c9c403771f9a585d51464c0b701c9ad03afc`; Draft PRs #1–#4 + Stacked Draft PR #5 [`https://github.com/Sskadii1/haise/pull/5`] open and unmerged; `main` untouched at `c7e84a2270080e8663cc4269876d90dc160f27ab`)
 - **Completed Phases:** **P0** (Upstream & Environment Audit), **P1** (MVP + Hardening), **P2** (`P2_CONDITIONAL_PASS`), **P2.5** (`P25_CONDITIONAL_PASS`), **P3** (`P3_CONDITIONAL_PASS`), **P4A** (**`P4A_CONDITIONAL_PASS`**: `P4A_PROTOCOL_VALIDATED` + `P4A_MULTI_PROCESS_VALIDATED` on `devbox` loopback TLS 1.3; `aggregate_limits_enforced=false` on undelegated `devbox`; `docker` `SANDBOX_BLOCKER`; external CLIs `CONFIG_BLOCKER`)
 - **Pending Validation:** **`P4B_PHYSICAL_VALIDATION_PENDING`** (physical multi-machine Node B/C/ThinkBook over Tailscale) + **`P4C_LIVE_PROVIDER_VALIDATION_PENDING`** (live `codex`/`agy`/`copilot` CLIs), followed by **P5** (Colab CLI)
 
