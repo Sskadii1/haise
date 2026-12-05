@@ -28,25 +28,34 @@ type CapabilityStatus struct {
 
 // TurnInput passes isolated workspace context and instructions to an IntelligenceProvider.
 type TurnInput struct {
-	TaskID         string
-	AgentRole      string
-	Title          string
-	Description    string
-	SpecPayload    string
-	WorkspacePath  string
-	BaselineSHA    string
-	ReworkFeedback []string
-	Round          int
+	TaskID                string
+	AgentRole             string
+	Phase                 string // worker_execution | sublead_analysis | sublead_debate
+	ReadOnly              bool
+	SessionID             string
+	AccountID             string
+	NodeID                string
+	Title                 string
+	Description           string
+	SpecPayload           string
+	StructuredContextJSON string
+	WorkspacePath         string
+	BaselineSHA           string
+	ReworkFeedback        []string
+	Round                 int
 }
 
 // TurnOutput represents the structured result of a single IntelligenceProvider turn.
 type TurnOutput struct {
 	ProviderID      string   `json:"provider_id"`
 	Summary         string   `json:"summary"`
+	StructuredJSON  string   `json:"structured_json,omitempty"`
 	FilesChanged    []string `json:"files_changed"`
 	ClaimedComplete bool     `json:"claimed_complete"`
 	Stdout          string   `json:"stdout,omitempty"`
 	Stderr          string   `json:"stderr,omitempty"`
+	InputTokens     *int64   `json:"input_tokens,omitempty"`
+	OutputTokens    *int64   `json:"output_tokens,omitempty"`
 	DurationMs      int64    `json:"duration_ms"`
 }
 

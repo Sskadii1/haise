@@ -11,10 +11,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Sskadii1/haise/internal/debate"
 	"github.com/Sskadii1/haise/internal/domain"
 	"github.com/Sskadii1/haise/internal/mast"
 	"github.com/Sskadii1/haise/internal/policy"
 	"github.com/Sskadii1/haise/internal/provider"
+	"github.com/Sskadii1/haise/internal/redact"
 	"github.com/Sskadii1/haise/internal/store"
 )
 
@@ -32,11 +34,12 @@ type Config struct {
 
 // Engine is the single authoritative scheduler and lifecycle coordinator for HAISE.
 type Engine struct {
-	cfg       Config
-	store     *store.SQLiteStore
-	compute   provider.ComputeProvider
-	providers map[string]provider.IntelligenceProvider
-	localNode domain.NodeInfo
+	cfg         Config
+	store       *store.SQLiteStore
+	compute     provider.ComputeProvider
+	providers   map[string]provider.IntelligenceProvider
+	coordinator *debate.Coordinator
+	localNode   domain.NodeInfo
 
 	sem    chan struct{}
 	wakeCh chan struct{}
@@ -80,12 +83,13 @@ func NewEngine(cfg Config, st *store.SQLiteStore, compute provider.ComputeProvid
 	}
 
 	e := &Engine{
-		cfg:           cfg,
-		store:         st,
-		compute:       compute,
-		providers:     provMap,
-		sem:           make(chan struct{}, cfg.MaxWorkers),
-		wakeCh:        make(chan struct{}, 16),
+		cfg:         cfg,
+		store:       st,
+		compute:     compute,
+		providers:   provMap,
+		coordinator: debate.NewCoordinator(st, compute, provMap, cfg.NodeID, provider.ReadSelfRSSBytes),
+		sem:         make(chan struct{}, cfg.MaxWorkers),
+		wakeCh:      make(chan struct{}, 16),
 		activeCancels: make(map[string]context.CancelFunc),
 		localNode: domain.NodeInfo{
 			ID:   cfg.NodeID,
@@ -241,6 +245,21 @@ func (e *Engine) validateSubmitted(ctx context.Context) {
 			})
 			continue
 		}
+		if task.Complexity.UsesDualSublead() {
+			subA, subB := debate.ResolveSubleadProviderIDs(task)
+			if _, ok := e.providers[subA]; !ok {
+				_, _ = e.store.TransitionTaskUnfenced(ctx, task.ID, domain.StateFailed, "control_plane", "unknown sublead_a provider", func(t *domain.Task) {
+					t.ErrorMessage = fmt.Sprintf("unknown sublead_a provider %q", subA)
+				})
+				continue
+			}
+			if _, ok := e.providers[subB]; !ok {
+				_, _ = e.store.TransitionTaskUnfenced(ctx, task.ID, domain.StateFailed, "control_plane", "unknown sublead_b provider", func(t *domain.Task) {
+					t.ErrorMessage = fmt.Sprintf("unknown sublead_b provider %q", subB)
+				})
+				continue
+			}
+		}
 
 		_, _ = e.store.TransitionTaskUnfenced(ctx, task.ID, domain.StateQueued, "control_plane", "validated and queued", func(t *domain.Task) {
 			t.BaselineCommit = baseline
@@ -273,7 +292,7 @@ func (e *Engine) dispatchReady(ctx context.Context) {
 		}
 
 		nextState := domain.StateExecuting
-		if task.Complexity == domain.ComplexityComplex {
+		if task.Complexity.UsesDualSublead() {
 			nextState = domain.StateAnalyzing
 		}
 		ownerID := fmt.Sprintf("%s:%s", e.cfg.NodeID, task.ID)
@@ -364,11 +383,14 @@ func (e *Engine) runWorkerTask(ctx context.Context, task domain.Task) {
 	if task.State == domain.StateAnalyzing {
 		task, err = e.runComplexAnalysisPhase(ctx, proj, task, &tl, &pl)
 		if err != nil {
-			if ctx.Err() == nil && !errors.Is(err, store.ErrStaleLease) {
-				e.handleExecutionFailure(ctx, task, &tl, &pl, "complex_analysis", err.Error(), "")
+			if ctx.Err() == nil && !errors.Is(err, store.ErrStaleLease) && !domain.IsTerminal(task.State) {
+				e.handleExecutionFailure(ctx, task, &tl, &pl, "complex_analysis", redact.String(err.Error()), "")
 			}
 			return
 		}
+	} else if task.Complexity == domain.ComplexityTrivial {
+		attempt := task.ReworkCount + task.RetryCount + 1
+		_, _ = e.coordinator.Run(ctx, proj, task, attempt)
 	}
 
 	ws, err := e.compute.CreateWorkspace(ctx, provider.WorkspaceSpec{
@@ -397,6 +419,10 @@ func (e *Engine) runWorkerTask(ctx context.Context, task domain.Task) {
 	turnOut, err := prov.ExecuteTurn(turnCtx, provider.TurnInput{
 		TaskID:         task.ID,
 		AgentRole:      string(domain.RoleWorker1),
+		Phase:          "worker_execution",
+		ReadOnly:       false,
+		SessionID:      fmt.Sprintf("%s-att%d-worker", task.ID, task.ReworkCount+task.RetryCount+1),
+		NodeID:         e.cfg.NodeID,
 		Title:          task.Title,
 		Description:    task.Description,
 		SpecPayload:    task.SpecPayload,
@@ -410,7 +436,7 @@ func (e *Engine) runWorkerTask(ctx context.Context, task domain.Task) {
 		return
 	}
 	if err != nil {
-		e.handleExecutionFailure(ctx, task, &tl, &pl, "execute_turn", err.Error(), "")
+		e.handleExecutionFailure(ctx, task, &tl, &pl, "execute_turn", redact.String(err.Error()), "")
 		_ = e.compute.CleanupWorkspace(context.Background(), ws)
 		return
 	}
@@ -448,7 +474,7 @@ func (e *Engine) runWorkerTask(ctx context.Context, task domain.Task) {
 			return
 		}
 		if runErr != nil {
-			e.handleExecutionFailure(ctx, task, &tl, &pl, "verify", runErr.Error(), diffHash)
+			e.handleExecutionFailure(ctx, task, &tl, &pl, "verify", redact.String(runErr.Error()), diffHash)
 			_ = e.compute.CleanupWorkspace(context.Background(), ws)
 			return
 		}
@@ -459,8 +485,8 @@ func (e *Engine) runWorkerTask(ctx context.Context, task domain.Task) {
 			ArtifactHash:  diffHash,
 			Command:       verifyCmd,
 			ExitCode:      res.ExitCode,
-			StdoutExcerpt: res.Stdout,
-			StderrExcerpt: res.Stderr,
+			StdoutExcerpt: redact.String(res.Stdout),
+			StderrExcerpt: redact.String(res.Stderr),
 			DurationMs:    res.DurationMs,
 			Verified:      res.ExitCode == 0 && !res.TimedOut,
 		}
@@ -472,7 +498,7 @@ func (e *Engine) runWorkerTask(ctx context.Context, task domain.Task) {
 			ArtifactHash:  diffHash,
 			Command:       "(none)",
 			ExitCode:      0,
-			StdoutExcerpt: turnOut.Summary,
+			StdoutExcerpt: redact.String(turnOut.Summary),
 			DurationMs:    turnOut.DurationMs,
 			Verified:      true,
 		}
@@ -520,7 +546,7 @@ func (e *Engine) runWorkerTask(ctx context.Context, task domain.Task) {
 		return
 	}
 
-	// Shadow-mode supervisor record (deterministic baseline in P1).
+	// Shadow-mode supervisor record (deterministic baseline in P1/P2).
 	shadowRec := "approve"
 	snap := CaptureResourceSnapshot()
 	shadowPayload, _ := json.Marshal(map[string]any{
@@ -548,75 +574,58 @@ func (e *Engine) runWorkerTask(ctx context.Context, task domain.Task) {
 	}
 
 	if gate.RequireApproval {
-		_, _ = e.store.CreateApproval(ctx, domain.ApprovalRecord{
-			TaskID:      task.ID,
-			GateType:    "human_signoff",
-			Status:      domain.ApprovalPending,
-			RequestedBy: "policy_engine",
-			Reason:      gate.Reason,
-		})
 		pl.CurrentStep = string(domain.StateAwaitingApproval)
 		pl.NextAction = "await_human_approval"
-		_ = e.store.UpsertLedgers(ctx, tl, pl)
-		_, _ = e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateAwaitingApproval, "policy", nil)
-		return
+	} else {
+		pl.CurrentStep = string(domain.StateCompleted)
+		pl.NextAction = "none"
 	}
 
-	pl.CurrentStep = string(domain.StateCompleted)
-	pl.NextAction = "none"
-	_ = e.store.UpsertLedgers(ctx, tl, pl)
-	_, _ = e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateCompleted, "control_plane", nil)
-	_ = e.compute.CleanupWorkspace(context.Background(), ws)
+	_, err = e.store.AcceptVerificationAndGateFenced(ctx, task.LeaseToken, task.ID, gate.RequireApproval, domain.ApprovalRecord{
+		GateType:       "human_signoff",
+		Status:         domain.ApprovalPending,
+		BaselineCommit: task.BaselineCommit,
+		ArtifactHash:   diffHash,
+		PlanHash:       task.SynthesizedPlanHash,
+		RequestedBy:    "policy_engine",
+		Reason:         gate.Reason,
+	}, tl, pl)
+	if err != nil {
+		return
+	}
+	if !gate.RequireApproval {
+		_ = e.compute.CleanupWorkspace(context.Background(), ws)
+	}
 }
 
 func (e *Engine) runComplexAnalysisPhase(ctx context.Context, proj domain.Project, task domain.Task, tl *domain.TaskLedger, pl *domain.ProgressLedger) (domain.Task, error) {
-	// Blinded independent commits for Sublead A and Sublead B (foundational commit-reveal gate).
-	round := task.ReworkCount + task.RetryCount + 1
-	hypA, _ := json.Marshal(map[string]any{
-		"role":     "sublead_a",
-		"approach": "architecture_decomposition",
-		"target":   proj.Name,
-		"baseline": task.BaselineCommit,
-		"round":    round,
-	})
-	hypB, _ := json.Marshal(map[string]any{
-		"role":     "sublead_b",
-		"approach": "adversarial_regression_check",
-		"target":   proj.Name,
-		"baseline": task.BaselineCommit,
-		"round":    round,
-	})
-	if _, err := e.store.CommitHypothesis(ctx, domain.HypothesisRecord{
-		TaskID:      task.ID,
-		AgentRole:   domain.RoleSubleadA,
-		Round:       round,
-		PayloadJSON: string(hypA),
-	}); err != nil {
-		return task, err
+	attempt := task.ReworkCount + task.RetryCount + 1
+	res, err := e.coordinator.Run(ctx, proj, task, attempt)
+	if refreshed, gErr := e.store.GetTask(ctx, task.ID); gErr == nil {
+		task = refreshed
 	}
-	if _, err := e.store.CommitHypothesis(ctx, domain.HypothesisRecord{
-		TaskID:      task.ID,
-		AgentRole:   domain.RoleSubleadB,
-		Round:       round,
-		PayloadJSON: string(hypB),
-	}); err != nil {
-		return task, err
-	}
-	if _, err := e.store.RevealHypothesesIfBothCommitted(ctx, task.ID, round); err != nil {
-		return task, err
-	}
-
-	var err error
-	task, err = e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateDebating, "subleads", nil)
-	if err != nil {
-		return task, err
-	}
-	task, err = e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StatePlanning, "subleads", nil)
 	if err != nil {
 		return task, err
 	}
 
-	tl.PlanSteps = append(tl.PlanSteps, "Isolated worktree execution", "Deterministic verification", "Policy and review gate")
+	if res.Decision.Escalate {
+		esc, escErr := e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateEscalated, "debate", func(t *domain.Task) {
+			t.MASTFailureCode = res.Decision.Outcome
+			t.ErrorMessage = res.Decision.Reason
+		})
+		if escErr == nil {
+			task = esc
+		}
+		return task, errors.New(res.Decision.Reason)
+	}
+
+	if res.Decision.SynthesizedPlan != nil {
+		for _, step := range res.Decision.SynthesizedPlan.ImplementationTasks {
+			tl.PlanSteps = append(tl.PlanSteps, fmt.Sprintf("%s: %s", step.ID, step.Title))
+		}
+		tl.KnownFacts = append(tl.KnownFacts, fmt.Sprintf("Synthesized plan %s (sha256=%s, supported=%d)",
+			res.Decision.SynthesizedPlan.PlanID, res.Decision.SynthesizedPlan.PlanSHA256, res.Decision.SupportedClaimCount))
+	}
 	pl.CurrentStep = string(domain.StatePlanning)
 	pl.NextAction = "execute_worker"
 	_ = e.store.UpsertLedgers(ctx, *tl, *pl)
@@ -693,20 +702,17 @@ func (e *Engine) GetTaskDiff(ctx context.Context, taskID string) (string, error)
 	return string(data), nil
 }
 
-// ApproveTask passes the mandatory human approval gate and marks the task COMPLETED.
+// ApproveTask passes the mandatory human approval gate bound to the task's current baseline & artifact hash.
 func (e *Engine) ApproveTask(ctx context.Context, taskID, actor, reason string) (domain.Task, error) {
-	task, err := e.store.GetTask(ctx, taskID)
-	if err != nil {
-		return domain.Task{}, err
-	}
-	if task.State != domain.StateAwaitingApproval {
-		return domain.Task{}, fmt.Errorf("task %s is in state %s, expected AWAITING_APPROVAL", taskID, task.State)
-	}
+	return e.ApproveTaskBound(ctx, taskID, "", "", actor, reason)
+}
+
+// ApproveTaskBound passes the mandatory human approval gate while enforcing commit & artifact bindings.
+func (e *Engine) ApproveTaskBound(ctx context.Context, taskID, expectedCommitSHA, expectedArtifactHash, actor, reason string) (domain.Task, error) {
 	if actor == "" {
 		actor = "human_operator"
 	}
-	_, _ = e.store.ResolveApproval(ctx, taskID, domain.ApprovalApproved, actor, reason)
-	updated, err := e.store.TransitionTaskUnfenced(ctx, taskID, domain.StateCompleted, actor, reason, nil)
+	updated, err := e.store.ApproveTaskBound(ctx, taskID, expectedCommitSHA, expectedArtifactHash, actor, reason)
 	if err != nil {
 		return domain.Task{}, err
 	}

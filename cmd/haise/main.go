@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -24,7 +26,7 @@ import (
 	"github.com/Sskadii1/haise/internal/store"
 )
 
-const version = "0.1.0-p1"
+const version = "0.2.0-p2"
 
 func defaultDataDir() string {
 	if v := os.Getenv("HAISE_DATA_DIR"); v != "" {
@@ -46,6 +48,38 @@ func defaultAPIURL() string {
 
 func defaultToken() string {
 	return os.Getenv("HAISE_AUTH_TOKEN")
+}
+
+// ensureOrLoadAuthToken resolves an explicit token or reads/generates <dataDir>/auth.token (0600)
+// without ever printing token bytes to stdout or stderr.
+func ensureOrLoadAuthToken(dataDir, explicit string, createIfMissing bool) (token string, tokenFile string, generated bool, err error) {
+	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
+		return trimmed, "", false, nil
+	}
+	tokPath := filepath.Join(dataDir, "auth.token")
+	raw, readErr := os.ReadFile(tokPath)
+	if readErr == nil {
+		if trimmed := strings.TrimSpace(string(raw)); trimmed != "" {
+			return trimmed, tokPath, false, nil
+		}
+	} else if !errors.Is(readErr, os.ErrNotExist) {
+		return "", tokPath, false, readErr
+	}
+	if !createIfMissing {
+		return "", tokPath, false, nil
+	}
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return "", tokPath, false, err
+	}
+	var buf [32]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", tokPath, false, err
+	}
+	tok := hex.EncodeToString(buf[:])
+	if err := os.WriteFile(tokPath, []byte(tok+"\n"), 0o600); err != nil {
+		return "", tokPath, false, err
+	}
+	return tok, tokPath, true, nil
 }
 
 func buildProviders(compute provider.ComputeProvider) []provider.IntelligenceProvider {
@@ -102,10 +136,10 @@ Usage:
   haise version
   haise doctor [--json] [--data-dir DIR]
   haise serve [--listen 127.0.0.1:8372] [--data-dir DIR] [--workers 2] [--node-role control_plane] [--auth-token TOKEN]
-  haise status [--api URL] [--token TOKEN]
+  haise status [--api URL] [--data-dir DIR] [--token TOKEN]
   haise project <add|list> [flags]
-  haise task <submit|list|show|diff|evidence|approve|reject|rework|pause|resume|cancel> [flags]
-  haise node list [--api URL] [--token TOKEN]
+  haise task <submit|list|show|diff|evidence|debate|approve|reject|rework|pause|resume|cancel> [flags]
+  haise node list [--api URL] [--data-dir DIR] [--token TOKEN]
 `)
 }
 
@@ -168,7 +202,11 @@ func cmdServe(args []string) error {
 		return err
 	}
 
-	if err := policy.ValidateServerBind(*listenAddr, *authToken, *nodeRole); err != nil {
+	resolvedToken, tokenFile, generated, err := ensureOrLoadAuthToken(*dataDir, *authToken, true)
+	if err != nil {
+		return err
+	}
+	if err := policy.ValidateServerBind(*listenAddr, resolvedToken, *nodeRole); err != nil {
 		return err
 	}
 
@@ -201,17 +239,26 @@ func cmdServe(args []string) error {
 		return err
 	}
 
-	srv := api.NewServer(eng, *authToken)
+	srv := api.NewServer(eng, resolvedToken)
 	httpSrv := &http.Server{
 		Addr:              *listenAddr,
 		Handler:           srv,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	tokNote := "explicit/env"
+	if tokenFile != "" {
+		if generated {
+			tokNote = "generated " + tokenFile + " (0600)"
+		} else {
+			tokNote = "loaded " + tokenFile
+		}
+	}
+
 	errCh := make(chan error, 1)
 	go func() {
-		fmt.Printf("HAISE control plane listening on http://%s (data: %s, workers: %d, role: %s)\n",
-			*listenAddr, *dataDir, *workers, *nodeRole)
+		fmt.Printf("HAISE control plane listening on http://%s (data: %s, workers: %d, role: %s, auth: %s)\n",
+			*listenAddr, *dataDir, *workers, *nodeRole, tokNote)
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
@@ -279,12 +326,17 @@ func apiDo(method, apiURL, token, path string, body any, out any) error {
 func cmdStatus(args []string) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	apiURL := fs.String("api", defaultAPIURL(), "control plane URL")
+	dataDir := fs.String("data-dir", defaultDataDir(), "persistent data directory")
 	token := fs.String("token", defaultToken(), "bearer auth token")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	resolvedTok, _, _, err := ensureOrLoadAuthToken(*dataDir, *token, false)
+	if err != nil {
+		return err
+	}
 	var res map[string]any
-	if err := apiDo("GET", *apiURL, *token, "/api/v1/health", nil, &res); err != nil {
+	if err := apiDo("GET", *apiURL, resolvedTok, "/api/v1/health", nil, &res); err != nil {
 		return err
 	}
 	enc := json.NewEncoder(os.Stdout)
@@ -300,6 +352,7 @@ func cmdProject(args []string) error {
 	case "add":
 		fs := flag.NewFlagSet("project add", flag.ContinueOnError)
 		apiURL := fs.String("api", defaultAPIURL(), "control plane URL")
+		dataDir := fs.String("data-dir", defaultDataDir(), "persistent data directory")
 		token := fs.String("token", defaultToken(), "bearer auth token")
 		name := fs.String("name", "", "project name")
 		repo := fs.String("repo", "", "absolute repository path")
@@ -314,12 +367,16 @@ func cmdProject(args []string) error {
 		if *name == "" || *repo == "" {
 			return errors.New("--name and --repo are required")
 		}
+		resolvedTok, _, _, err := ensureOrLoadAuthToken(*dataDir, *token, false)
+		if err != nil {
+			return err
+		}
 		absRepo, err := filepath.Abs(*repo)
 		if err != nil {
 			return err
 		}
 		var created domain.Project
-		err = apiDo("POST", *apiURL, *token, "/api/v1/projects", domain.Project{
+		err = apiDo("POST", *apiURL, resolvedTok, "/api/v1/projects", domain.Project{
 			Name:              *name,
 			RepoPath:          absRepo,
 			DefaultBranch:     *branch,
@@ -338,12 +395,17 @@ func cmdProject(args []string) error {
 	case "list":
 		fs := flag.NewFlagSet("project list", flag.ContinueOnError)
 		apiURL := fs.String("api", defaultAPIURL(), "control plane URL")
+		dataDir := fs.String("data-dir", defaultDataDir(), "persistent data directory")
 		token := fs.String("token", defaultToken(), "bearer auth token")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
+		resolvedTok, _, _, err := ensureOrLoadAuthToken(*dataDir, *token, false)
+		if err != nil {
+			return err
+		}
 		var list []domain.Project
-		if err := apiDo("GET", *apiURL, *token, "/api/v1/projects", nil, &list); err != nil {
+		if err := apiDo("GET", *apiURL, resolvedTok, "/api/v1/projects", nil, &list); err != nil {
 			return err
 		}
 		enc := json.NewEncoder(os.Stdout)
@@ -356,7 +418,7 @@ func cmdProject(args []string) error {
 
 func cmdTask(args []string) error {
 	if len(args) < 1 {
-		return errors.New("usage: haise task <submit|list|show|diff|evidence|approve|reject|rework|pause|resume|cancel>")
+		return errors.New("usage: haise task <submit|list|show|diff|evidence|debate|approve|reject|rework|pause|resume|cancel>")
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -365,12 +427,17 @@ func cmdTask(args []string) error {
 	case "submit":
 		fs := flag.NewFlagSet("task submit", flag.ContinueOnError)
 		apiURL := fs.String("api", defaultAPIURL(), "control plane URL")
+		dataDir := fs.String("data-dir", defaultDataDir(), "persistent data directory")
 		token := fs.String("token", defaultToken(), "bearer auth token")
 		project := fs.String("project", "", "project ID or name")
 		title := fs.String("title", "", "task title")
 		desc := fs.String("description", "", "task description")
-		complexity := fs.String("complexity", "trivial", "trivial | complex")
+		complexity := fs.String("complexity", "trivial", "trivial | standard | complex | high_uncertainty")
 		providerID := fs.String("provider", "mock", "provider ID (mock | cli-codex | cli-antigravity | cli-copilot)")
+		subleadA := fs.String("sublead-a-provider", "", "Sublead A provider ID override")
+		subleadB := fs.String("sublead-b-provider", "", "Sublead B provider ID override")
+		subleadAAcct := fs.String("sublead-a-account", "", "Sublead A account ID")
+		subleadBAcct := fs.String("sublead-b-account", "", "Sublead B account ID")
 		verifyCmd := fs.String("verify-cmd", "", "verification command override")
 		requireApproval := fs.Bool("require-approval", false, "require human approval gate")
 		specJSON := fs.String("spec", "", "optional JSON spec_payload")
@@ -379,12 +446,19 @@ func cmdTask(args []string) error {
 		dependsOn := fs.String("depends-on", "", "comma-separated dependency task IDs")
 		maxRetries := fs.Int("max-retries", 2, "maximum retries")
 		maxRework := fs.Int("max-rework", 2, "maximum rework cycles")
+		maxDebate := fs.Int("max-debate-rounds", 0, "optional maximum debate rounds override")
+		maxCalls := fs.Int("max-provider-calls", 0, "optional maximum debate provider calls override")
+		debateBudget := fs.Int("debate-budget", 0, "optional debate budget in seconds override")
 		budget := fs.Int("budget", 300, "budget in seconds")
 		if err := fs.Parse(rest); err != nil {
 			return err
 		}
 		if *project == "" || *title == "" {
 			return errors.New("--project and --title are required")
+		}
+		resolvedTok, _, _, err := ensureOrLoadAuthToken(*dataDir, *token, false)
+		if err != nil {
+			return err
 		}
 		payloadSpec := *specJSON
 		if *specFile != "" {
@@ -415,12 +489,33 @@ func cmdTask(args []string) error {
 			"budget_seconds":    *budget,
 			"depends_on":        deps,
 		}
+		if *subleadA != "" {
+			req["sublead_a_provider_id"] = *subleadA
+		}
+		if *subleadB != "" {
+			req["sublead_b_provider_id"] = *subleadB
+		}
+		if *subleadAAcct != "" {
+			req["sublead_a_account_id"] = *subleadAAcct
+		}
+		if *subleadBAcct != "" {
+			req["sublead_b_account_id"] = *subleadBAcct
+		}
+		if *maxDebate > 0 {
+			req["max_debate_rounds"] = *maxDebate
+		}
+		if *maxCalls > 0 {
+			req["max_provider_calls"] = *maxCalls
+		}
+		if *debateBudget > 0 {
+			req["debate_budget_seconds"] = *debateBudget
+		}
 		if strings.HasPrefix(*project, "proj-") {
 			req["project_id"] = *project
 			delete(req, "project_name")
 		}
 		var created domain.Task
-		if err := apiDo("POST", *apiURL, *token, "/api/v1/tasks", req, &created); err != nil {
+		if err := apiDo("POST", *apiURL, resolvedTok, "/api/v1/tasks", req, &created); err != nil {
 			return err
 		}
 		enc := json.NewEncoder(os.Stdout)
@@ -430,38 +525,48 @@ func cmdTask(args []string) error {
 	case "list":
 		fs := flag.NewFlagSet("task list", flag.ContinueOnError)
 		apiURL := fs.String("api", defaultAPIURL(), "control plane URL")
+		dataDir := fs.String("data-dir", defaultDataDir(), "persistent data directory")
 		token := fs.String("token", defaultToken(), "bearer auth token")
 		state := fs.String("state", "", "filter by state")
 		projectID := fs.String("project-id", "", "filter by project ID")
 		if err := fs.Parse(rest); err != nil {
 			return err
 		}
+		resolvedTok, _, _, err := ensureOrLoadAuthToken(*dataDir, *token, false)
+		if err != nil {
+			return err
+		}
 		var tasks []domain.Task
 		path := fmt.Sprintf("/api/v1/tasks?state=%s&project_id=%s", *state, *projectID)
-		if err := apiDo("GET", *apiURL, *token, path, nil, &tasks); err != nil {
+		if err := apiDo("GET", *apiURL, resolvedTok, path, nil, &tasks); err != nil {
 			return err
 		}
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		return enc.Encode(tasks)
 
-	case "show", "diff", "evidence":
+	case "show", "diff", "evidence", "debate":
 		fs := flag.NewFlagSet("task "+sub, flag.ContinueOnError)
 		apiURL := fs.String("api", defaultAPIURL(), "control plane URL")
+		dataDir := fs.String("data-dir", defaultDataDir(), "persistent data directory")
 		token := fs.String("token", defaultToken(), "bearer auth token")
-		if err := fs.Parse(rest); err != nil {
+		id, err := parseTaskIDAndFlags(fs, rest)
+		if err != nil {
 			return err
 		}
-		if fs.NArg() < 1 {
+		if id == "" {
 			return fmt.Errorf("usage: haise task %s <task-id>", sub)
 		}
-		id := fs.Arg(0)
+		resolvedTok, _, _, err := ensureOrLoadAuthToken(*dataDir, *token, false)
+		if err != nil {
+			return err
+		}
 		path := "/api/v1/tasks/" + id
 		if sub != "show" {
 			path += "/" + sub
 		}
 		var out any
-		if err := apiDo("GET", *apiURL, *token, path, nil, &out); err != nil {
+		if err := apiDo("GET", *apiURL, resolvedTok, path, nil, &out); err != nil {
 			return err
 		}
 		if sub == "diff" {
@@ -479,20 +584,29 @@ func cmdTask(args []string) error {
 	case "approve", "reject", "rework", "pause", "resume", "cancel":
 		fs := flag.NewFlagSet("task "+sub, flag.ContinueOnError)
 		apiURL := fs.String("api", defaultAPIURL(), "control plane URL")
+		dataDir := fs.String("data-dir", defaultDataDir(), "persistent data directory")
 		token := fs.String("token", defaultToken(), "bearer auth token")
 		reason := fs.String("reason", "", "operator reason")
 		actor := fs.String("actor", "cli_operator", "actor identifier")
-		if err := fs.Parse(rest); err != nil {
+		expectedCommit := fs.String("expected-commit", "", "expected baseline commit SHA binding")
+		expectedArtifact := fs.String("expected-artifact-hash", "", "expected verification artifact SHA-256 binding")
+		id, err := parseTaskIDAndFlags(fs, rest)
+		if err != nil {
 			return err
 		}
-		if fs.NArg() < 1 {
+		if id == "" {
 			return fmt.Errorf("usage: haise task %s <task-id> [--reason ...]", sub)
 		}
-		id := fs.Arg(0)
+		resolvedTok, _, _, err := ensureOrLoadAuthToken(*dataDir, *token, false)
+		if err != nil {
+			return err
+		}
 		var updated domain.Task
-		if err := apiDo("POST", *apiURL, *token, fmt.Sprintf("/api/v1/tasks/%s/%s", id, sub), map[string]string{
-			"actor":  *actor,
-			"reason": *reason,
+		if err := apiDo("POST", *apiURL, resolvedTok, fmt.Sprintf("/api/v1/tasks/%s/%s", id, sub), map[string]string{
+			"actor":                  *actor,
+			"reason":                 *reason,
+			"expected_commit_sha":    *expectedCommit,
+			"expected_artifact_hash": *expectedArtifact,
 		}, &updated); err != nil {
 			return err
 		}
@@ -505,18 +619,47 @@ func cmdTask(args []string) error {
 	}
 }
 
+func parseTaskIDAndFlags(fs *flag.FlagSet, args []string) (string, error) {
+	var pos []string
+	rem := args
+	for len(rem) > 0 {
+		if err := fs.Parse(rem); err != nil {
+			return "", err
+		}
+		rest := fs.Args()
+		if len(rest) == 0 {
+			break
+		}
+		if rest[0] == "--" {
+			pos = append(pos, rest[1:]...)
+			break
+		}
+		pos = append(pos, rest[0])
+		rem = rest[1:]
+	}
+	if len(pos) == 0 {
+		return "", nil
+	}
+	return pos[0], nil
+}
+
 func cmdNode(args []string) error {
 	if len(args) < 1 || args[0] != "list" {
-		return errors.New("usage: haise node list [--api URL]")
+		return errors.New("usage: haise node list [--api URL] [--data-dir DIR]")
 	}
 	fs := flag.NewFlagSet("node list", flag.ContinueOnError)
 	apiURL := fs.String("api", defaultAPIURL(), "control plane URL")
+	dataDir := fs.String("data-dir", defaultDataDir(), "persistent data directory")
 	token := fs.String("token", defaultToken(), "bearer auth token")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
+	resolvedTok, _, _, err := ensureOrLoadAuthToken(*dataDir, *token, false)
+	if err != nil {
+		return err
+	}
 	var nodes []domain.NodeInfo
-	if err := apiDo("GET", *apiURL, *token, "/api/v1/nodes", nil, &nodes); err != nil {
+	if err := apiDo("GET", *apiURL, resolvedTok, "/api/v1/nodes", nil, &nodes); err != nil {
 		return err
 	}
 	enc := json.NewEncoder(os.Stdout)

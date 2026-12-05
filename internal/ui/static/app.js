@@ -115,12 +115,13 @@ async function selectTask(taskId) {
 
 async function loadTaskDetails(taskId) {
   try {
-    const [detail, diffRes, evidence, hyps, ledgers] = await Promise.all([
+    const [detail, diffRes, evidence, hyps, ledgers, debateRes] = await Promise.all([
       api(`/api/v1/tasks/${encodeURIComponent(taskId)}`),
       api(`/api/v1/tasks/${encodeURIComponent(taskId)}/diff`),
       api(`/api/v1/tasks/${encodeURIComponent(taskId)}/evidence`),
       api(`/api/v1/tasks/${encodeURIComponent(taskId)}/hypotheses`),
       api(`/api/v1/tasks/${encodeURIComponent(taskId)}/ledgers`),
+      api(`/api/v1/tasks/${encodeURIComponent(taskId)}/debate`).catch(() => null),
     ]);
     const t = detail.task;
     document.getElementById('inspectorEmpty').classList.add('hidden');
@@ -162,15 +163,51 @@ async function loadTaskDetails(taskId) {
       <pre class="code-block">${escapeHtml(JSON.stringify(tl, null, 2))}</pre>
     `;
 
-    document.getElementById('tab-hypotheses').innerHTML = hyps.length
-      ? hyps.map(h => `
+    let debateHtml = '';
+    if (debateRes && (debateRes.telemetry || debateRes.resolution_decision || (debateRes.rounds && debateRes.rounds.length))) {
+      const tel = debateRes.telemetry || {};
+      const dec = debateRes.resolution_decision || {};
+      const plan = debateRes.synthesized_plan || null;
+      const rounds = debateRes.rounds || [];
+      debateHtml += `
+        <div class="kv-grid" style="margin-bottom:10px">
+          <div class="kv-box"><div class="kv-label">Resolution</div><div class="kv-val">${escapeHtml(dec.outcome || tel.plan_acceptance_outcome || '-')} (validated=${Boolean(debateRes.validated)})</div></div>
+          <div class="kv-box"><div class="kv-label">Claims</div><div class="kv-val">Supported=${tel.claims_supported ?? 0} / Refuted=${tel.claims_refuted ?? 0} / Unresolved=${tel.claims_unresolved ?? 0}</div></div>
+          <div class="kv-box"><div class="kv-label">Debate Budget</div><div class="kv-val">Rounds=${tel.debate_rounds ?? rounds.length} &bull; Calls=${tel.provider_calls ?? 0} &bull; Tokens=${escapeHtml(tel.observable_token_usage || 'UNKNOWN')}</div></div>
+          <div class="kv-box"><div class="kv-label">Plan SHA-256</div><div class="kv-val">${escapeHtml((debateRes.plan_sha256 || '-').slice(0, 16))}</div></div>
+        </div>`;
+      if (rounds.length) {
+        debateHtml += '<h4>Structured Debate Rounds</h4>' + rounds.map(r => {
+          const claims = (r.submissions || []).flatMap(sub => (sub.claims || []).map(c =>
+            `<li><code>${escapeHtml(sub.agent_role)}</code> <strong>${escapeHtml(c.claim_id)}</strong> [${escapeHtml(c.status)}]: ${escapeHtml(c.statement)}</li>`
+          )).join('');
+          const verifs = (r.executed_verifications || []).map(v =>
+            `<div class="muted">Verification: <code>${escapeHtml(v.command)}</code> &rarr; exit=${v.exit_code} verified=${v.verified}</div>`
+          ).join('');
+          return `<div class="kv-box" style="margin-bottom:8px">
+            <div class="kv-label">Round ${r.round} &bull; Supported=${r.supported_claims} Refuted=${r.refuted_claims} Blocking=${r.active_blocking_issues}</div>
+            ${claims ? `<ul style="margin:6px 0;padding-left:18px">${claims}</ul>` : ''}
+            ${verifs}
+          </div>`;
+        }).join('');
+      }
+      if (plan) {
+        debateHtml += `<h4>Synthesized DAG Plan</h4><pre class="code-block">${escapeHtml(JSON.stringify(plan, null, 2))}</pre>`;
+      }
+    }
+
+    const subs = (debateRes && debateRes.submissions && debateRes.submissions.length) ? debateRes.submissions : hyps;
+    const subsHtml = subs.length
+      ? '<h4>Blinded Commit-Reveal Submissions</h4>' + subs.map(h => `
           <div class="kv-box" style="margin-bottom:8px">
-            <div class="kv-label">${escapeHtml(h.agent_role)} &bull; Round ${h.round} &bull; ${h.revealed ? 'REVEALED' : 'BLINDED'}</div>
-            <div class="muted">SHA-256 Commit: ${escapeHtml(h.commitment_sha256)}</div>
+            <div class="kv-label">${escapeHtml(h.agent_role)} &bull; Round ${h.round} &bull; ${h.revealed ? 'REVEALED' : 'BLINDED'} &bull; ${escapeHtml(h.provider_id || '')}</div>
+            <div class="muted">SHA-256 Commit: ${escapeHtml(h.commitment_sha256 || h.canonical_sha256 || '')}</div>
             <pre class="code-block">${escapeHtml(h.revealed ? h.payload_json : '[REDACTED UNTIL PEER COMMITS]')}</pre>
           </div>
         `).join('')
-      : '<div class="empty-state">Trivial fast-path or no Sublead hypotheses recorded yet.</div>';
+      : (debateHtml ? '' : '<div class="empty-state">Trivial fast-path or no Sublead hypotheses recorded yet.</div>');
+
+    document.getElementById('tab-hypotheses').innerHTML = debateHtml + subsHtml;
 
     document.getElementById('tab-diff').innerHTML = renderDiff(diffRes.diff || '');
 
@@ -246,7 +283,7 @@ function connectSSE() {
     refreshHealth();
   };
 
-  for (const evType of ['project.registered','task.submitted','task.lease_acquired','task.state_changed','evidence.recorded','hypotheses.revealed','supervisor.shadow_evaluated','task.recovered']) {
+  for (const evType of ['project.registered','task.submitted','task.lease_acquired','task.state_changed','evidence.recorded','hypothesis.committed','hypotheses.revealed','debate.round_completed','debate.plan_synthesized','supervisor.shadow_evaluated','task.recovered']) {
     eventSource.addEventListener(evType, handleEvent);
   }
   eventSource.onmessage = handleEvent;
@@ -291,17 +328,20 @@ document.getElementById('projectForm').onsubmit = async (e) => {
 document.getElementById('taskForm').onsubmit = async (e) => {
   e.preventDefault();
   const fd = new FormData(e.target);
+  const payload = {
+    project_id: fd.get('project_id'),
+    title: fd.get('title'),
+    description: fd.get('description'),
+    complexity: fd.get('complexity'),
+    provider_id: fd.get('provider_id'),
+    verify_command: fd.get('verify_command'),
+    require_approval: fd.get('require_approval') === 'on',
+  };
+  if (fd.get('sublead_a_provider_id')) payload.sublead_a_provider_id = fd.get('sublead_a_provider_id');
+  if (fd.get('sublead_b_provider_id')) payload.sublead_b_provider_id = fd.get('sublead_b_provider_id');
   const created = await api('/api/v1/tasks', {
     method: 'POST',
-    body: JSON.stringify({
-      project_id: fd.get('project_id'),
-      title: fd.get('title'),
-      description: fd.get('description'),
-      complexity: fd.get('complexity'),
-      provider_id: fd.get('provider_id'),
-      verify_command: fd.get('verify_command'),
-      require_approval: fd.get('require_approval') === 'on',
-    }),
+    body: JSON.stringify(payload),
   });
   document.getElementById('taskModal').classList.add('hidden');
   e.target.reset();

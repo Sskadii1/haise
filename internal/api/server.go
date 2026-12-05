@@ -5,13 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 
 	"github.com/Sskadii1/haise/internal/controlplane"
 	"github.com/Sskadii1/haise/internal/domain"
 	"github.com/Sskadii1/haise/internal/provider"
+	"github.com/Sskadii1/haise/internal/redact"
 	"github.com/Sskadii1/haise/internal/store"
 	"github.com/Sskadii1/haise/internal/ui"
 )
@@ -21,7 +21,7 @@ type Server struct {
 	engine    *controlplane.Engine
 	authToken string
 	mux       *http.ServeMux
-	secrets   []string
+	redactor  *redact.Redactor
 }
 
 // NewServer initializes routes, auth middleware, and secret redaction.
@@ -30,14 +30,7 @@ func NewServer(engine *controlplane.Engine, authToken string) *Server {
 		engine:    engine,
 		authToken: authToken,
 		mux:       http.NewServeMux(),
-	}
-	for _, envKey := range []string{"GH_TOKEN", "GITHUB_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"} {
-		if v := os.Getenv(envKey); len(v) > 6 {
-			s.secrets = append(s.secrets, v)
-		}
-	}
-	if len(authToken) > 0 {
-		s.secrets = append(s.secrets, authToken)
+		redactor:  redact.New(authToken),
 	}
 	s.registerRoutes()
 	return s
@@ -60,6 +53,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/tasks/{id}/diff", s.withAuth(s.handleGetTaskDiff))
 	s.mux.HandleFunc("GET /api/v1/tasks/{id}/evidence", s.withAuth(s.handleGetTaskEvidence))
 	s.mux.HandleFunc("GET /api/v1/tasks/{id}/hypotheses", s.withAuth(s.handleGetTaskHypotheses))
+	s.mux.HandleFunc("GET /api/v1/tasks/{id}/debate", s.withAuth(s.handleGetTaskDebate))
 	s.mux.HandleFunc("GET /api/v1/tasks/{id}/ledgers", s.withAuth(s.handleGetTaskLedgers))
 
 	s.mux.HandleFunc("POST /api/v1/tasks/{id}/approve", s.withAuth(s.handleTaskAction("approve")))
@@ -81,31 +75,27 @@ func (s *Server) registerRoutes() {
 
 func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.authToken != "" {
-			got := ""
-			authHdr := r.Header.Get("Authorization")
-			if strings.HasPrefix(authHdr, "Bearer ") {
-				got = strings.TrimSpace(strings.TrimPrefix(authHdr, "Bearer "))
-			} else if r.URL.Path == "/api/v1/events" {
-				got = strings.TrimSpace(r.URL.Query().Get("token"))
-			}
-			if subtle.ConstantTimeCompare([]byte(got), []byte(s.authToken)) != 1 {
-				writeErr(w, http.StatusUnauthorized, "unauthorized: valid bearer token required")
-				return
-			}
+		if strings.TrimSpace(s.authToken) == "" {
+			writeErr(w, http.StatusUnauthorized, "unauthorized: server auth token not configured")
+			return
+		}
+		got := ""
+		authHdr := r.Header.Get("Authorization")
+		if strings.HasPrefix(authHdr, "Bearer ") {
+			got = strings.TrimSpace(strings.TrimPrefix(authHdr, "Bearer "))
+		} else if r.URL.Path == "/api/v1/events" {
+			got = strings.TrimSpace(r.URL.Query().Get("token"))
+		}
+		if subtle.ConstantTimeCompare([]byte(got), []byte(s.authToken)) != 1 {
+			writeErr(w, http.StatusUnauthorized, "unauthorized: valid bearer token required")
+			return
 		}
 		next(w, r)
 	}
 }
 
 func (s *Server) redact(in string) string {
-	out := in
-	for _, sec := range s.secrets {
-		if sec != "" {
-			out = strings.ReplaceAll(out, sec, "[REDACTED]")
-		}
-	}
-	return out
+	return s.redactor.Redact(in)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -192,36 +182,42 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 }
 
 type submitTaskReq struct {
-	IdempotencyKey  string                 `json:"idempotency_key"`
-	ProjectID       string                 `json:"project_id"`
-	ProjectName     string                 `json:"project_name"`
-	Title           string                 `json:"title"`
-	Description     string                 `json:"description"`
-	Complexity      domain.ComplexityClass `json:"complexity"`
-	ProviderID      string                 `json:"provider_id"`
-	Priority        int                    `json:"priority"`
-	VerifyCommand   string                 `json:"verify_command"`
-	RequireApproval bool                   `json:"require_approval"`
-	SpecPayload     string                 `json:"spec_payload"`
-	ToolCategory    string                 `json:"tool_category"`
-	MaxRetries      *int                   `json:"max_retries"`
-	MaxReworkCycles *int                   `json:"max_rework_cycles"`
-	MaxDebateRounds *int                   `json:"max_debate_rounds"`
-	BudgetSeconds   *int                   `json:"budget_seconds"`
-	DependsOn       []string               `json:"depends_on"`
+	IdempotencyKey      string                 `json:"idempotency_key"`
+	ProjectID           string                 `json:"project_id"`
+	ProjectName         string                 `json:"project_name"`
+	Title               string                 `json:"title"`
+	Description         string                 `json:"description"`
+	Complexity          domain.ComplexityClass `json:"complexity"`
+	ProviderID          string                 `json:"provider_id"`
+	SubleadAProviderID  string                 `json:"sublead_a_provider_id"`
+	SubleadBProviderID  string                 `json:"sublead_b_provider_id"`
+	SubleadAAccountID   string                 `json:"sublead_a_account_id"`
+	SubleadBAccountID   string                 `json:"sublead_b_account_id"`
+	Priority            int                    `json:"priority"`
+	VerifyCommand       string                 `json:"verify_command"`
+	RequireApproval     bool                   `json:"require_approval"`
+	SpecPayload         string                 `json:"spec_payload"`
+	ToolCategory        string                 `json:"tool_category"`
+	MaxRetries          *int                   `json:"max_retries"`
+	MaxReworkCycles     *int                   `json:"max_rework_cycles"`
+	MaxDebateRounds     *int                   `json:"max_debate_rounds"`
+	MaxProviderCalls    *int                   `json:"max_provider_calls"`
+	DebateBudgetSeconds *int                   `json:"debate_budget_seconds"`
+	BudgetSeconds       *int                   `json:"budget_seconds"`
+	DependsOn           []string               `json:"depends_on"`
 }
 
 func (s *Server) handleSubmitTask(w http.ResponseWriter, r *http.Request) {
 	var req submitTaskReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		writeErr(w, http.StatusBadRequest, s.redact("invalid JSON: "+err.Error()))
 		return
 	}
 	projID := req.ProjectID
 	if projID == "" && req.ProjectName != "" {
 		p, err := s.engine.Store().GetProjectByName(r.Context(), req.ProjectName)
 		if err != nil {
-			writeErr(w, http.StatusNotFound, "project not found: "+req.ProjectName)
+			writeErr(w, http.StatusNotFound, s.redact("project not found: "+req.ProjectName))
 			return
 		}
 		projID = p.ID
@@ -235,9 +231,17 @@ func (s *Server) handleSubmitTask(w http.ResponseWriter, r *http.Request) {
 	if req.MaxReworkCycles != nil {
 		maxRework = *req.MaxReworkCycles
 	}
-	maxDebate := 2
+	maxDebate := 0
 	if req.MaxDebateRounds != nil {
 		maxDebate = *req.MaxDebateRounds
+	}
+	maxProviderCalls := 0
+	if req.MaxProviderCalls != nil {
+		maxProviderCalls = *req.MaxProviderCalls
+	}
+	debateBudget := 0
+	if req.DebateBudgetSeconds != nil {
+		debateBudget = *req.DebateBudgetSeconds
 	}
 	budget := 300
 	if req.BudgetSeconds != nil {
@@ -245,21 +249,27 @@ func (s *Server) handleSubmitTask(w http.ResponseWriter, r *http.Request) {
 	}
 
 	task, existed, err := s.engine.Store().SubmitTask(r.Context(), domain.Task{
-		IdempotencyKey:  req.IdempotencyKey,
-		ProjectID:       projID,
-		Title:           req.Title,
-		Description:     req.Description,
-		Complexity:      req.Complexity,
-		ProviderID:      req.ProviderID,
-		Priority:        req.Priority,
-		VerifyCommand:   req.VerifyCommand,
-		RequireApproval: req.RequireApproval,
-		SpecPayload:     req.SpecPayload,
-		ToolCategory:    req.ToolCategory,
-		MaxRetries:      maxRetries,
-		MaxReworkCycles: maxRework,
-		MaxDebateRounds: maxDebate,
-		BudgetSeconds:   budget,
+		IdempotencyKey:      req.IdempotencyKey,
+		ProjectID:           projID,
+		Title:               req.Title,
+		Description:         req.Description,
+		Complexity:          req.Complexity,
+		ProviderID:          req.ProviderID,
+		SubleadAProviderID:  req.SubleadAProviderID,
+		SubleadBProviderID:  req.SubleadBProviderID,
+		SubleadAAccountID:   req.SubleadAAccountID,
+		SubleadBAccountID:   req.SubleadBAccountID,
+		Priority:            req.Priority,
+		VerifyCommand:       req.VerifyCommand,
+		RequireApproval:     req.RequireApproval,
+		SpecPayload:         req.SpecPayload,
+		ToolCategory:        req.ToolCategory,
+		MaxRetries:          maxRetries,
+		MaxReworkCycles:     maxRework,
+		MaxDebateRounds:     maxDebate,
+		MaxProviderCalls:    maxProviderCalls,
+		DebateBudgetSeconds: debateBudget,
+		BudgetSeconds:       budget,
 	}, req.DependsOn)
 	if err != nil {
 		status := http.StatusBadRequest
@@ -345,7 +355,90 @@ func (s *Server) handleGetTaskHypotheses(w http.ResponseWriter, r *http.Request)
 	if hyps == nil {
 		hyps = []domain.HypothesisRecord{}
 	}
+	for i := range hyps {
+		if !hyps[i].Revealed {
+			hyps[i].PayloadJSON = ""
+		} else {
+			hyps[i].PayloadJSON = s.redact(hyps[i].PayloadJSON)
+		}
+	}
 	writeJSON(w, http.StatusOK, hyps)
+}
+
+func (s *Server) parseJSONOrNil(raw string) any {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	redacted := s.redact(raw)
+	var out any
+	if err := json.Unmarshal([]byte(redacted), &out); err != nil {
+		return redacted
+	}
+	return out
+}
+
+func (s *Server) handleGetTaskDebate(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, err := s.engine.Store().GetTask(r.Context(), id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "task not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, s.redact(err.Error()))
+		return
+	}
+
+	subs, err := s.engine.Store().ListSubmissions(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, s.redact(err.Error()))
+		return
+	}
+	if subs == nil {
+		subs = []store.SubleadSubmissionRow{}
+	}
+	for i := range subs {
+		if !subs[i].Revealed {
+			subs[i].PayloadJSON = ""
+		} else {
+			subs[i].PayloadJSON = s.redact(subs[i].PayloadJSON)
+		}
+	}
+
+	rawRounds, err := s.engine.Store().ListDebateRounds(r.Context(), id, -1)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, s.redact(err.Error()))
+		return
+	}
+	rounds := make([]any, 0, len(rawRounds))
+	for _, raw := range rawRounds {
+		if parsed := s.parseJSONOrNil(raw); parsed != nil {
+			rounds = append(rounds, parsed)
+		}
+	}
+
+	planJSON, decisionJSON, planSHA256, validated, err := s.engine.Store().GetLatestSynthesizedPlan(r.Context(), id)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusInternalServerError, s.redact(err.Error()))
+		return
+	}
+
+	telJSON, err := s.engine.Store().GetLatestDebateTelemetry(r.Context(), id)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusInternalServerError, s.redact(err.Error()))
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"task_id":             id,
+		"submissions":         subs,
+		"rounds":              rounds,
+		"synthesized_plan":    s.parseJSONOrNil(planJSON),
+		"resolution_decision": s.parseJSONOrNil(decisionJSON),
+		"plan_sha256":         planSHA256,
+		"validated":           validated,
+		"telemetry":           s.parseJSONOrNil(telJSON),
+	})
 }
 
 func (s *Server) handleGetTaskLedgers(w http.ResponseWriter, r *http.Request) {
@@ -366,8 +459,10 @@ func (s *Server) handleGetTaskLedgers(w http.ResponseWriter, r *http.Request) {
 }
 
 type actionReq struct {
-	Actor  string `json:"actor"`
-	Reason string `json:"reason"`
+	Actor                string `json:"actor"`
+	Reason               string `json:"reason"`
+	ExpectedCommitSHA    string `json:"expected_commit_sha"`
+	ExpectedArtifactHash string `json:"expected_artifact_hash"`
 }
 
 func (s *Server) handleTaskAction(action string) http.HandlerFunc {
@@ -383,7 +478,7 @@ func (s *Server) handleTaskAction(action string) http.HandlerFunc {
 		var err error
 		switch action {
 		case "approve":
-			updated, err = s.engine.ApproveTask(r.Context(), id, req.Actor, req.Reason)
+			updated, err = s.engine.ApproveTaskBound(r.Context(), id, req.ExpectedCommitSHA, req.ExpectedArtifactHash, req.Actor, req.Reason)
 		case "reject":
 			updated, err = s.engine.RejectTask(r.Context(), id, req.Actor, req.Reason)
 		case "rework":
@@ -402,6 +497,8 @@ func (s *Server) handleTaskAction(action string) http.HandlerFunc {
 			status := http.StatusConflict
 			if errors.Is(err, store.ErrNotFound) {
 				status = http.StatusNotFound
+			} else if errors.Is(err, store.ErrApprovalMismatch) {
+				status = http.StatusConflict
 			}
 			writeErr(w, status, s.redact(err.Error()))
 			return

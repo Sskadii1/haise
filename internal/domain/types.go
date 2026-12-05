@@ -29,13 +29,20 @@ const (
 )
 
 // ComplexityClass classifies whether a task uses the simplified trivial fast-path
-// or the full Dual-Sublead engineering loop.
+// or the Dual-Sublead engineering workflow.
 type ComplexityClass string
 
 const (
-	ComplexityTrivial ComplexityClass = "trivial"
-	ComplexityComplex ComplexityClass = "complex"
+	ComplexityTrivial         ComplexityClass = "trivial"
+	ComplexityStandard        ComplexityClass = "standard"
+	ComplexityComplex         ComplexityClass = "complex"
+	ComplexityHighUncertainty ComplexityClass = "high_uncertainty"
 )
+
+// UsesDualSublead returns true for all non-trivial complexity tiers.
+func (c ComplexityClass) UsesDualSublead() bool {
+	return c != ComplexityTrivial && c != ""
+}
 
 // AgentRole identifies the seven logical agent roles in HAISE.
 type AgentRole string
@@ -119,37 +126,44 @@ type Project struct {
 
 // Task represents the authoritative unit of orchestrated engineering work.
 type Task struct {
-	ID              string          `json:"id"`
-	IdempotencyKey  string          `json:"idempotency_key,omitempty"`
-	ProjectID       string          `json:"project_id"`
-	Title           string          `json:"title"`
-	Description     string          `json:"description"`
-	Complexity      ComplexityClass `json:"complexity"`
-	ProviderID      string          `json:"provider_id"`
-	State           TaskState       `json:"state"`
-	PrePauseState   TaskState       `json:"pre_pause_state,omitempty"`
-	Priority        int             `json:"priority"`
-	BaselineCommit  string          `json:"baseline_commit"`
-	WorkspacePath   string          `json:"workspace_path"`
-	AssignedNodeID  string          `json:"assigned_node_id"`
-	LeaseOwner      string          `json:"lease_owner,omitempty"`
-	LeaseToken      int64           `json:"lease_token"`
-	LeaseExpiresAt  *time.Time      `json:"lease_expires_at,omitempty"`
-	VerifyCommand   string          `json:"verify_command"`
-	RequireApproval bool            `json:"require_approval"`
-	SpecPayload     string          `json:"spec_payload,omitempty"`
-	ToolCategory    string          `json:"tool_category,omitempty"` // standard, security_research, external_publish
-	MaxRetries      int             `json:"max_retries"`
-	RetryCount      int             `json:"retry_count"`
-	MaxReworkCycles int             `json:"max_rework_cycles"`
-	ReworkCount     int             `json:"rework_count"`
-	MaxDebateRounds int             `json:"max_debate_rounds"`
-	BudgetSeconds   int             `json:"budget_seconds"`
-	MASTFailureCode string          `json:"mast_failure_code,omitempty"`
-	ErrorMessage    string          `json:"error_message,omitempty"`
-	CreatedAt       time.Time       `json:"created_at"`
-	UpdatedAt       time.Time       `json:"updated_at"`
-	CompletedAt     *time.Time      `json:"completed_at,omitempty"`
+	ID                  string          `json:"id"`
+	IdempotencyKey      string          `json:"idempotency_key,omitempty"`
+	ProjectID           string          `json:"project_id"`
+	Title               string          `json:"title"`
+	Description         string          `json:"description"`
+	Complexity          ComplexityClass `json:"complexity"`
+	ProviderID          string          `json:"provider_id"`
+	SubleadAProviderID  string          `json:"sublead_a_provider_id,omitempty"`
+	SubleadBProviderID  string          `json:"sublead_b_provider_id,omitempty"`
+	SubleadAAccountID   string          `json:"sublead_a_account_id,omitempty"`
+	SubleadBAccountID   string          `json:"sublead_b_account_id,omitempty"`
+	State               TaskState       `json:"state"`
+	PrePauseState       TaskState       `json:"pre_pause_state,omitempty"`
+	Priority            int             `json:"priority"`
+	BaselineCommit      string          `json:"baseline_commit"`
+	WorkspacePath       string          `json:"workspace_path"`
+	AssignedNodeID      string          `json:"assigned_node_id"`
+	LeaseOwner          string          `json:"lease_owner,omitempty"`
+	LeaseToken          int64           `json:"lease_token"`
+	LeaseExpiresAt      *time.Time      `json:"lease_expires_at,omitempty"`
+	VerifyCommand       string          `json:"verify_command"`
+	RequireApproval     bool            `json:"require_approval"`
+	SpecPayload         string          `json:"spec_payload,omitempty"`
+	ToolCategory        string          `json:"tool_category,omitempty"` // standard, security_research, external_publish
+	MaxRetries          int             `json:"max_retries"`
+	RetryCount          int             `json:"retry_count"`
+	MaxReworkCycles     int             `json:"max_rework_cycles"`
+	ReworkCount         int             `json:"rework_count"`
+	MaxDebateRounds     int             `json:"max_debate_rounds"`
+	MaxProviderCalls    int             `json:"max_provider_calls"`
+	BudgetSeconds       int             `json:"budget_seconds"`
+	DebateBudgetSeconds int             `json:"debate_budget_seconds"`
+	SynthesizedPlanHash string          `json:"synthesized_plan_hash,omitempty"`
+	MASTFailureCode     string          `json:"mast_failure_code,omitempty"`
+	ErrorMessage        string          `json:"error_message,omitempty"`
+	CreatedAt           time.Time       `json:"created_at"`
+	UpdatedAt           time.Time       `json:"updated_at"`
+	CompletedAt         *time.Time      `json:"completed_at,omitempty"`
 }
 
 // TaskLedger tracks verified facts, assumptions, baseline commit, and structured plan steps
@@ -181,11 +195,15 @@ type ProgressLedger struct {
 type HypothesisRecord struct {
 	ID               string     `json:"id"`
 	TaskID           string     `json:"task_id"`
+	Attempt          int        `json:"attempt"`
 	AgentRole        AgentRole  `json:"agent_role"`
+	ProviderID       string     `json:"provider_id,omitempty"`
 	Round            int        `json:"round"`
+	BaselineCommit   string     `json:"baseline_commit,omitempty"`
 	CommitmentSHA256 string     `json:"commitment_sha256"`
 	PayloadJSON      string     `json:"payload_json"`
 	Revealed         bool       `json:"revealed"`
+	LeaseToken       int64      `json:"lease_token,omitempty"`
 	CreatedAt        time.Time  `json:"created_at"`
 	RevealedAt       *time.Time `json:"revealed_at,omitempty"`
 }
@@ -216,17 +234,21 @@ const (
 	ApprovalReworkRequested ApprovalStatus = "rework_requested"
 )
 
-// ApprovalRecord tracks mandatory approval gates and operator decisions.
+// ApprovalRecord tracks mandatory approval gates bound to commit, plan, artifact, and lease token.
 type ApprovalRecord struct {
-	ID          string         `json:"id"`
-	TaskID      string         `json:"task_id"`
-	GateType    string         `json:"gate_type"`
-	Status      ApprovalStatus `json:"status"`
-	RequestedBy string         `json:"requested_by"`
-	DecidedBy   string         `json:"decided_by,omitempty"`
-	Reason      string         `json:"reason,omitempty"`
-	CreatedAt   time.Time      `json:"created_at"`
-	DecidedAt   *time.Time     `json:"decided_at,omitempty"`
+	ID             string         `json:"id"`
+	TaskID         string         `json:"task_id"`
+	GateType       string         `json:"gate_type"`
+	Status         ApprovalStatus `json:"status"`
+	BaselineCommit string         `json:"baseline_commit,omitempty"`
+	ArtifactHash   string         `json:"artifact_hash,omitempty"`
+	PlanHash       string         `json:"plan_hash,omitempty"`
+	LeaseToken     int64          `json:"lease_token,omitempty"`
+	RequestedBy    string         `json:"requested_by"`
+	DecidedBy      string         `json:"decided_by,omitempty"`
+	Reason         string         `json:"reason,omitempty"`
+	CreatedAt      time.Time      `json:"created_at"`
+	DecidedAt      *time.Time     `json:"decided_at,omitempty"`
 }
 
 // Checkpoint records durable control-plane recovery state for an active task.
