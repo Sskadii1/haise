@@ -26,7 +26,7 @@ import (
 	"github.com/Sskadii1/haise/internal/store"
 )
 
-const version = "0.2.5-p25"
+const version = "0.3.0-p3"
 
 func defaultDataDir() string {
 	if v := os.Getenv("HAISE_DATA_DIR"); v != "" {
@@ -110,6 +110,8 @@ func main() {
 		err = cmdServe(os.Args[2:])
 	case "status":
 		err = cmdStatus(os.Args[2:])
+	case "pool":
+		err = cmdPool(os.Args[2:])
 	case "project":
 		err = cmdProject(os.Args[2:])
 	case "task":
@@ -137,8 +139,9 @@ Usage:
   haise doctor [--json] [--data-dir DIR]
   haise serve [--listen 127.0.0.1:8372] [--data-dir DIR] [--workers 2] [--node-role control_plane] [--auth-token TOKEN]
   haise status [--api URL] [--data-dir DIR] [--token TOKEN]
+  haise pool [--api URL] [--data-dir DIR] [--token TOKEN]
   haise project <add|list> [flags]
-  haise task <submit|list|show|diff|evidence|debate|approve|reject|rework|pause|resume|cancel> [flags]
+  haise task <submit|list|show|diff|evidence|debate|graph|approve|reject|rework|pause|resume|cancel> [flags]
   haise node list [--api URL] [--data-dir DIR] [--token TOKEN]
 `)
 }
@@ -157,10 +160,41 @@ func cmdDoctor(args []string) error {
 		return err
 	}
 
+	sysSampler := controlplane.NewLinuxSystemResourcesProvider(
+		filepath.Join(*dataDir, "workspaces"),
+		filepath.Join(*dataDir, "candidates"),
+		filepath.Join(*dataDir, "artifacts"),
+	)
+	sysSnap := sysSampler.Sample()
+	gov := controlplane.NewResourceGovernor(controlplane.GovernorConfig{
+		RequestedConcurrency: 4,
+		Sys:                  sysSampler,
+	})
+	cpuCap := gov.EffectiveMaxConcurrency(sysSnap, "cpu")
+	ioCap := gov.EffectiveMaxConcurrency(sysSnap, "io")
+
 	if *jsonOut {
+		out := map[string]any{
+			"checked_at":     report.CheckedAt,
+			"hardware":       report.Hardware,
+			"sandboxes":      report.Sandboxes,
+			"toolchains":     report.Toolchains,
+			"upstream_tools": report.UpstreamTools,
+			"providers":      report.Providers,
+			"cgroup":         sysSnap.Cgroup,
+			"pool_capacity": map[string]any{
+				"requested_max":          4,
+				"effective_cpu_cap":      cpuCap,
+				"effective_io_cap":       ioCap,
+				"avail_ram_mb":           sysSnap.AvailRAMBytes / (1024 * 1024),
+				"total_ram_mb":           sysSnap.TotalRAMBytes / (1024 * 1024),
+				"sampled_tree_rss_bytes": sysSnap.SampledTreeRSSBytes,
+				"sample_note":            sysSnap.SampleNote,
+			},
+		}
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
-		return enc.Encode(report)
+		return enc.Encode(out)
 	}
 
 	hw := report.Hardware
@@ -174,13 +208,37 @@ func cmdDoctor(args []string) error {
 		fmt.Println("GPU: none detected")
 	}
 
+	if sysSnap.Cgroup != nil {
+		memStr := "max"
+		if sysSnap.Cgroup.HasMemoryMax {
+			memStr = fmt.Sprintf("%d MiB (cur=%d MiB, peak=%d MiB)",
+				sysSnap.Cgroup.MemoryMaxBytes/(1024*1024),
+				sysSnap.Cgroup.MemoryCurrentBytes/(1024*1024),
+				sysSnap.Cgroup.MemoryPeakBytes/(1024*1024),
+			)
+		}
+		cpuStr := "max"
+		if sysSnap.Cgroup.CPUQuotaUS > 0 && sysSnap.Cgroup.CPUPeriodUS > 0 {
+			cpuStr = fmt.Sprintf("%d/%d us", sysSnap.Cgroup.CPUQuotaUS, sysSnap.Cgroup.CPUPeriodUS)
+		}
+		pidsStr := "max"
+		if sysSnap.Cgroup.HasPIDsMax {
+			pidsStr = fmt.Sprintf("%d (cur=%d)", sysSnap.Cgroup.PIDsMax, sysSnap.Cgroup.PIDsCurrent)
+		}
+		fmt.Printf("Cgroup v2 (%s): mem=%s | cpu=%s | pids=%s\n", sysSnap.Cgroup.Path, memStr, cpuStr, pidsStr)
+	}
+	fmt.Printf("Worker Pool Effective Capacity (requested up to 4): cpu-bound=%d | io-bound=%d\n", cpuCap, ioCap)
+
 	fmt.Println("\nSandbox Isolation Backends:")
 	for _, s := range report.Sandboxes {
 		detail := s.IsolationDetail
 		if !s.Available && s.BlockerReason != "" {
 			detail = s.BlockerReason
 		}
-		fmt.Printf("  %-12s %-15s %s\n", s.Kind, s.Readiness, detail)
+		fmt.Printf("  %-12s %-15s %s (aggregate_limits_enforced=%t)\n", s.Kind, s.Readiness, detail, s.AggregateLimitsEnforced)
+		if s.LimitScopeNote != "" {
+			fmt.Printf("    limit_scope: %s\n", s.LimitScopeNote)
+		}
 	}
 	fmt.Println("\nLocal Toolchains:")
 	for _, t := range report.Toolchains {
@@ -201,13 +259,16 @@ func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listenAddr := fs.String("listen", "127.0.0.1:8372", "HTTP listen address (loopback or Tailscale 100.64.0.0/10)")
 	dataDir := fs.String("data-dir", defaultDataDir(), "persistent data directory")
-	workers := fs.Int("workers", 2, "maximum concurrent task workers")
+	workers := fs.Int("workers", 2, "maximum concurrent P3 coding workers (1..4, bounded by ResourceGovernor)")
 	nodeRole := fs.String("node-role", string(domain.NodeRoleControlPlane), "node role (control_plane | worker)")
 	nodeName := fs.String("node-name", "", "logical node name")
 	authToken := fs.String("auth-token", defaultToken(), "bearer token for API/SSE requests")
 	leaseTTL := fs.Duration("lease-ttl", 30*time.Second, "task lease TTL")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *workers < 1 || *workers > 4 {
+		return fmt.Errorf("--workers must be between 1 and 4, got %d", *workers)
 	}
 
 	resolvedToken, tokenFile, generated, err := ensureOrLoadAuthToken(*dataDir, *authToken, true)
@@ -228,13 +289,14 @@ func cmdServe(args []string) error {
 	nodeID := "node-" + *nodeRole
 	compute := provider.NewLocalComputeProvider(nodeID, *dataDir)
 	eng, err := controlplane.NewEngine(controlplane.Config{
-		DataDir:      *dataDir,
-		NodeID:       nodeID,
-		NodeName:     *nodeName,
-		NodeRole:     domain.NodeRole(*nodeRole),
-		MaxWorkers:   *workers,
-		LeaseTTL:     *leaseTTL,
-		PollInterval: 250 * time.Millisecond,
+		DataDir:          *dataDir,
+		NodeID:           nodeID,
+		NodeName:         *nodeName,
+		NodeRole:         domain.NodeRole(*nodeRole),
+		MaxWorkers:       *workers,
+		RequestedWorkers: *workers,
+		LeaseTTL:         *leaseTTL,
+		PollInterval:     250 * time.Millisecond,
 	}, st, compute, buildProviders(compute))
 	if err != nil {
 		return err
@@ -345,6 +407,27 @@ func cmdStatus(args []string) error {
 	}
 	var res map[string]any
 	if err := apiDo("GET", *apiURL, resolvedTok, "/api/v1/health", nil, &res); err != nil {
+		return err
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(res)
+}
+
+func cmdPool(args []string) error {
+	fs := flag.NewFlagSet("pool", flag.ContinueOnError)
+	apiURL := fs.String("api", defaultAPIURL(), "control plane URL")
+	dataDir := fs.String("data-dir", defaultDataDir(), "persistent data directory")
+	token := fs.String("token", defaultToken(), "bearer auth token")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	resolvedTok, _, _, err := ensureOrLoadAuthToken(*dataDir, *token, false)
+	if err != nil {
+		return err
+	}
+	var res map[string]any
+	if err := apiDo("GET", *apiURL, resolvedTok, "/api/v1/pool", nil, &res); err != nil {
 		return err
 	}
 	enc := json.NewEncoder(os.Stdout)
@@ -552,6 +635,41 @@ func cmdTask(args []string) error {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		return enc.Encode(tasks)
+
+	case "graph":
+		fs := flag.NewFlagSet("task graph", flag.ContinueOnError)
+		apiURL := fs.String("api", defaultAPIURL(), "control plane URL")
+		dataDir := fs.String("data-dir", defaultDataDir(), "persistent data directory")
+		token := fs.String("token", defaultToken(), "bearer auth token")
+		id, err := parseTaskIDAndFlags(fs, rest)
+		if err != nil {
+			return err
+		}
+		if id == "" {
+			return errors.New("usage: haise task graph <task-id>")
+		}
+		resolvedTok, _, _, err := ensureOrLoadAuthToken(*dataDir, *token, false)
+		if err != nil {
+			return err
+		}
+		var childrenRes, intRes map[string]any
+		if err := apiDo("GET", *apiURL, resolvedTok, "/api/v1/tasks/"+id+"/children", nil, &childrenRes); err != nil {
+			return err
+		}
+		if err := apiDo("GET", *apiURL, resolvedTok, "/api/v1/tasks/"+id+"/integration", nil, &intRes); err != nil {
+			return err
+		}
+		out := map[string]any{
+			"task_id":     id,
+			"children":    childrenRes["children"],
+			"attempts":    childrenRes["attempts"],
+			"telemetry":   childrenRes["telemetry"],
+			"checkpoint":  intRes["checkpoint"],
+			"integration": intRes["queue"],
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(out)
 
 	case "show", "diff", "evidence", "debate":
 		fs := flag.NewFlagSet("task "+sub, flag.ContinueOnError)

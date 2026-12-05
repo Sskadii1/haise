@@ -37,8 +37,63 @@ async function refreshHealth() {
       const totalMB = Math.round(h.hardware.total_ram_bytes / (1024 * 1024));
       document.getElementById('ramBadge').textContent = `Host RAM: ${availMB}/${totalMB} MB free`;
     }
+    if (h.pool) renderPoolSnapshot(h.pool);
   } catch (e) {
     console.warn('health check failed', e);
+  }
+}
+
+async function refreshPool() {
+  try {
+    const p = await api('/api/v1/pool');
+    renderPoolSnapshot(p);
+  } catch (e) {
+    console.warn('pool refresh failed', e);
+  }
+}
+
+function renderPoolSnapshot(p) {
+  const badge = document.getElementById('poolBadge');
+  const sum = document.getElementById('poolCapSummary');
+  const grid = document.getElementById('poolMetricsGrid');
+  const slotsEl = document.getElementById('poolSlotsGrid');
+  const decEl = document.getElementById('poolDecisionsFeed');
+  if (!badge || !p) return;
+
+  const active = p.active_workers ?? 0;
+  const effCap = p.effective_max_admitted ?? 0;
+  const reqCap = p.requested_concurrency ?? 0;
+  badge.textContent = `Pool: ${active}/${effCap} (req ${reqCap})`;
+  badge.className = active > 0 ? 'pill pill-ok' : 'pill pill-neutral';
+  if (sum) sum.textContent = `${active} active / ${effCap} effective max (req ${reqCap})`;
+
+  const cg = p.cgroup || null;
+  const cgMem = cg && cg.has_memory_max ? `${Math.round(cg.memory_max_bytes / (1024 * 1024))} MiB cap` : 'no cgroup mem cap';
+  const cgPids = cg && cg.has_pids_max ? `${cg.pids_current}/${cg.pids_max} pids` : 'unlimited pids';
+  const treeMB = ((p.sampled_tree_rss_bytes || 0) / (1024 * 1024)).toFixed(1);
+  if (grid) {
+    grid.innerHTML = `
+      <div class="kv-box"><div class="kv-label">Worker Admission</div><div class="kv-val">Active ${active} / Eff ${effCap} (Req ${reqCap})</div></div>
+      <div class="kv-box"><div class="kv-label">Memory Budget</div><div class="kv-val">Reserved ${p.reserved_memory_mb || 0} MiB &bull; Avail ${p.available_host_ram_mb || 0}/${p.total_host_ram_mb || 0} MiB</div></div>
+      <div class="kv-box"><div class="kv-label">Cgroup v2</div><div class="kv-val">${escapeHtml(cgMem)} &bull; ${escapeHtml(cgPids)}</div></div>
+      <div class="kv-box"><div class="kv-label">Sampled Process Tree</div><div class="kv-val">${treeMB} MiB<div class="muted">${escapeHtml(p.sample_note || '')}</div></div></div>
+    `;
+  }
+  if (slotsEl) {
+    const slots = p.slots || [];
+    slotsEl.innerHTML = slots.map(s => `
+      <div class="kv-box">
+        <div class="kv-label">${escapeHtml(s.worker_id)} &bull; ${s.busy ? 'BUSY' : 'IDLE'}</div>
+        <div class="kv-val">${s.busy ? `<strong>${escapeHtml(s.assigned_role || '-')}</strong> (${escapeHtml(s.child_task_id || '-')})` : 'Available slot'}</div>
+        <div class="muted">${s.busy ? `${escapeHtml(s.provider_id || '')} att #${s.attempt_number || 0}` : escapeHtml(s.node_id || '')}</div>
+      </div>
+    `).join('');
+  }
+  if (decEl) {
+    const decs = (p.recent_decisions || []).slice(-10).reverse();
+    decEl.innerHTML = decs.length
+      ? decs.map(d => `<div class="event-row">[${d.admitted ? 'ADMIT' : 'DEFER'}] child=${escapeHtml(d.child_task_id)} reason=${escapeHtml(d.reason_code)} (${d.active_workers}/${d.effective_cap}) ${escapeHtml(d.reason_detail)}</div>`).join('')
+      : '<div class="muted">No admission decisions recorded yet.</div>';
   }
 }
 
@@ -115,13 +170,15 @@ async function selectTask(taskId) {
 
 async function loadTaskDetails(taskId) {
   try {
-    const [detail, diffRes, evidence, hyps, ledgers, debateRes] = await Promise.all([
+    const [detail, diffRes, evidence, hyps, ledgers, debateRes, childrenRes, intRes] = await Promise.all([
       api(`/api/v1/tasks/${encodeURIComponent(taskId)}`),
       api(`/api/v1/tasks/${encodeURIComponent(taskId)}/diff`),
       api(`/api/v1/tasks/${encodeURIComponent(taskId)}/evidence`),
       api(`/api/v1/tasks/${encodeURIComponent(taskId)}/hypotheses`),
       api(`/api/v1/tasks/${encodeURIComponent(taskId)}/ledgers`),
       api(`/api/v1/tasks/${encodeURIComponent(taskId)}/debate`).catch(() => null),
+      api(`/api/v1/tasks/${encodeURIComponent(taskId)}/children`).catch(() => null),
+      api(`/api/v1/tasks/${encodeURIComponent(taskId)}/integration`).catch(() => null),
     ]);
     const t = detail.task;
     document.getElementById('inspectorEmpty').classList.add('hidden');
@@ -209,6 +266,47 @@ async function loadTaskDetails(taskId) {
 
     document.getElementById('tab-hypotheses').innerHTML = debateHtml + subsHtml;
 
+    const childList = (childrenRes && childrenRes.children) ? childrenRes.children : [];
+    const attemptsMap = (childrenRes && childrenRes.attempts) ? childrenRes.attempts : {};
+    const p3Tel = (childrenRes && childrenRes.telemetry) ? childrenRes.telemetry : null;
+    const intQueue = (intRes && intRes.queue) ? intRes.queue : [];
+    const intCP = (intRes && intRes.checkpoint) ? intRes.checkpoint : null;
+    let p3Html = '';
+    if (p3Tel) {
+      p3Html += `
+        <div class="kv-grid" style="margin-bottom:10px">
+          <div class="kv-box"><div class="kv-label">Child DAG</div><div class="kv-val">${p3Tel.completed_children}/${p3Tel.total_children} done (fail=${p3Tel.failed_children}, blk=${p3Tel.blocked_children})</div></div>
+          <div class="kv-box"><div class="kv-label">Concurrency</div><div class="kv-val">Peak ${p3Tel.peak_concurrent_workers} / Eff ${p3Tel.effective_concurrency} (Req ${p3Tel.requested_concurrency})</div></div>
+          <div class="kv-box"><div class="kv-label">Timing (ms)</div><div class="kv-val">Wait=${p3Tel.queue_wait_total_ms} &bull; Exec=${p3Tel.execution_total_ms} &bull; Int=${p3Tel.integration_total_ms} &bull; Ver=${p3Tel.verification_total_ms}</div></div>
+          <div class="kv-box"><div class="kv-label">RSS / Sandbox</div><div class="kv-val">${escapeHtml(p3Tel.sandbox_backend || '-')} &bull; Tree ${( (p3Tel.sampled_peak_tree_rss_bytes || 0)/(1024*1024)).toFixed(1)} MiB</div></div>
+        </div>`;
+    }
+    if (childList.length) {
+      p3Html += '<h4>Child Task DAG</h4>' + childList.map(c => {
+        const atts = attemptsMap[c.id] || [];
+        return `<div class="kv-box" style="margin-bottom:8px">
+          <div class="kv-label">${escapeHtml(c.plan_task_id)} (${escapeHtml(c.id)}) &bull; <span class="state-badge state-${escapeHtml(c.state)}">${escapeHtml(c.state)}</span></div>
+          <div class="kv-val"><strong>${escapeHtml(c.title)}</strong></div>
+          <div class="muted">Role: ${escapeHtml(c.assigned_worker_role || '-')} (${escapeHtml(c.assigned_worker_id || 'unassigned')}) &bull; Provider: ${escapeHtml(c.provider_id)} &bull; Attempts: ${atts.length} &bull; Retries: ${c.retry_count}/${c.max_retries} &bull; Rework: ${c.rework_count}/${c.max_rework_cycles}</div>
+          <div class="muted">Deps: ${escapeHtml((c.dependencies || []).join(', ') || 'none')} &bull; Scope: ${escapeHtml((c.authorized_scope || []).join(', ') || '-')}</div>
+          ${c.integrated_commit ? `<div class="muted">Integrated Commit: ${escapeHtml(c.integrated_commit)}</div>` : ''}
+          ${c.error_message ? `<div class="muted" style="color:#f87171">${escapeHtml(c.mast_failure_code || '')} ${escapeHtml(c.error_message)}</div>` : ''}
+        </div>`;
+      }).join('');
+    } else {
+      p3Html += '<div class="empty-state">No P3 child tasks materialized for this task (trivial fast-path or pre-execution).</div>';
+    }
+    if (intCP || intQueue.length) {
+      p3Html += '<h4>Serialized Candidate Integration</h4>';
+      if (intCP) {
+        p3Html += `<div class="kv-box" style="margin-bottom:8px"><div class="kv-label">Candidate Checkpoint</div><div class="muted">Commit: ${escapeHtml(intCP.candidate_commit)} &bull; Integrated: ${escapeHtml((intCP.integrated_child_ids || []).join(', ') || 'none')}</div></div>`;
+      }
+      if (intQueue.length) {
+        p3Html += intQueue.map(it => `<div class="event-row">Queue ${escapeHtml(it.id)} child=${escapeHtml(it.child_task_id)} att#${it.attempt_number} &rarr; <strong>${escapeHtml(it.state)}</strong> commit=${escapeHtml(it.integrated_commit || '-')}</div>`).join('');
+      }
+    }
+    document.getElementById('tab-children').innerHTML = p3Html;
+
     document.getElementById('tab-diff').innerHTML = renderDiff(diffRes.diff || '');
 
     document.getElementById('tab-evidence').innerHTML = evidence.length
@@ -281,9 +379,17 @@ function connectSSE() {
     } catch {}
     refreshTasks();
     refreshHealth();
+    refreshPool();
   };
 
-  for (const evType of ['project.registered','task.submitted','task.lease_acquired','task.state_changed','evidence.recorded','hypothesis.committed','hypotheses.revealed','debate.round_completed','debate.plan_synthesized','supervisor.shadow_evaluated','task.recovered']) {
+  for (const evType of [
+    'project.registered','task.submitted','task.lease_acquired','task.state_changed',
+    'evidence.recorded','hypothesis.committed','hypotheses.revealed',
+    'debate.round_completed','debate.plan_synthesized','supervisor.shadow_evaluated','task.recovered',
+    'p3.graph_materialized','p3.child_admitted','p3.admission_deferred',
+    'p3.child_started','p3.child_state_changed','p3.child_recovered','p3.child_blocked',
+    'p3.integration_queued','p3.child_integrated','p3.integration_conflict'
+  ]) {
     eventSource.addEventListener(evType, handleEvent);
   }
   eventSource.onmessage = handleEvent;
@@ -350,7 +456,7 @@ document.getElementById('taskForm').onsubmit = async (e) => {
 };
 
 (async () => {
-  await Promise.all([refreshHealth(), refreshProjects(), refreshNodes(), refreshTasks()]);
+  await Promise.all([refreshHealth(), refreshPool(), refreshProjects(), refreshNodes(), refreshTasks()]);
   connectSSE();
-  setInterval(refreshHealth, 10000);
+  setInterval(() => { refreshHealth(); refreshPool(); }, 10000);
 })();

@@ -48,6 +48,7 @@ body {
 .pill-ok { color: var(--ok); border-color: rgba(34,197,94,0.4); }
 .pill-warn { color: var(--warn); border-color: rgba(245,158,11,0.4); }
 .pill-danger { color: var(--danger); border-color: rgba(239,68,68,0.4); }
+.pill-neutral { color: var(--text); border-color: var(--border); }
 
 .container {
   max-width: 1360px;
@@ -143,9 +144,9 @@ select, input, textarea {
   background: #223044; color: var(--text);
 }
 .state-COMPLETED { background: rgba(34,197,94,0.2); color: var(--ok); }
-.state-AWAITING_APPROVAL { background: rgba(245,158,11,0.22); color: var(--warn); }
-.state-FAILED, .state-ESCALATED, .state-CANCELLED { background: rgba(239,68,68,0.22); color: var(--danger); }
-.state-EXECUTING, .state-VERIFYING, .state-ANALYZING, .state-DEBATING, .state-PLANNING, .state-REVIEWING {
+.state-AWAITING_APPROVAL, .state-AWAITING_INTEGRATION, .state-RETRYING, .state-REWORK_REQUIRED { background: rgba(245,158,11,0.22); color: var(--warn); }
+.state-FAILED, .state-ESCALATED, .state-CANCELLED, .state-BLOCKED_DEPENDENCY { background: rgba(239,68,68,0.22); color: var(--danger); }
+.state-EXECUTING, .state-VERIFYING, .state-ANALYZING, .state-DEBATING, .state-PLANNING, .state-REVIEWING, .state-RUNNING, .state-INTEGRATING {
   background: rgba(56,189,248,0.2); color: var(--accent);
 }
 

@@ -10,6 +10,7 @@ import (
 
 	"github.com/Sskadii1/haise/internal/controlplane"
 	"github.com/Sskadii1/haise/internal/domain"
+	"github.com/Sskadii1/haise/internal/execsec"
 	"github.com/Sskadii1/haise/internal/provider"
 	"github.com/Sskadii1/haise/internal/redact"
 	"github.com/Sskadii1/haise/internal/store"
@@ -43,6 +44,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/health", s.withAuth(s.handleHealth))
 	s.mux.HandleFunc("GET /api/v1/doctor", s.withAuth(s.handleDoctor))
+	s.mux.HandleFunc("GET /api/v1/pool", s.withAuth(s.handleGetPool))
 
 	s.mux.HandleFunc("GET /api/v1/projects", s.withAuth(s.handleListProjects))
 	s.mux.HandleFunc("POST /api/v1/projects", s.withAuth(s.handleCreateProject))
@@ -55,6 +57,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/tasks/{id}/hypotheses", s.withAuth(s.handleGetTaskHypotheses))
 	s.mux.HandleFunc("GET /api/v1/tasks/{id}/debate", s.withAuth(s.handleGetTaskDebate))
 	s.mux.HandleFunc("GET /api/v1/tasks/{id}/ledgers", s.withAuth(s.handleGetTaskLedgers))
+	s.mux.HandleFunc("GET /api/v1/tasks/{id}/children", s.withAuth(s.handleGetTaskChildren))
+	s.mux.HandleFunc("GET /api/v1/tasks/{id}/integration", s.withAuth(s.handleGetTaskIntegration))
 
 	s.mux.HandleFunc("POST /api/v1/tasks/{id}/approve", s.withAuth(s.handleTaskAction("approve")))
 	s.mux.HandleFunc("POST /api/v1/tasks/{id}/reject", s.withAuth(s.handleTaskAction("reject")))
@@ -116,10 +120,113 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		counts[string(t.State)]++
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":      "ok",
-		"resources":   controlplane.CaptureResourceSnapshot(),
-		"hardware":    hw,
-		"task_counts": counts,
+		"status":           "ok",
+		"resources":        controlplane.CaptureResourceSnapshot(),
+		"hardware":         hw,
+		"task_counts":      counts,
+		"pool":             s.engine.PoolSnapshot(),
+		"sandbox_backends": s.engine.Compute().SandboxStatus(r.Context()),
+	})
+}
+
+type poolStatusResponse struct {
+	domain.PoolSnapshot
+	SandboxBackends []execsec.BackendStatus `json:"sandbox_backends"`
+}
+
+func (s *Server) handleGetPool(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, poolStatusResponse{
+		PoolSnapshot:    s.engine.PoolSnapshot(),
+		SandboxBackends: s.engine.Compute().SandboxStatus(r.Context()),
+	})
+}
+
+func (s *Server) handleGetTaskChildren(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, err := s.engine.Store().GetTask(r.Context(), id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "task not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, s.redact(err.Error()))
+		return
+	}
+	children, err := s.engine.Store().ListChildTasks(r.Context(), id, 0)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, s.redact(err.Error()))
+		return
+	}
+	if children == nil {
+		children = []domain.ChildTask{}
+	}
+	attempts := make(map[string][]domain.ChildAttempt, len(children))
+	for i := range children {
+		children[i].ErrorMessage = s.redact(children[i].ErrorMessage)
+		atts, aErr := s.engine.Store().ListChildAttempts(r.Context(), children[i].ID)
+		if aErr == nil {
+			if atts == nil {
+				atts = []domain.ChildAttempt{}
+			}
+			for j := range atts {
+				atts[j].ErrorMessage = s.redact(atts[j].ErrorMessage)
+			}
+			attempts[children[i].ID] = atts
+		}
+	}
+	tel, telErr := s.engine.Store().GetLatestP3Telemetry(r.Context(), id)
+	if telErr != nil && !errors.Is(telErr, store.ErrNotFound) {
+		writeErr(w, http.StatusInternalServerError, s.redact(telErr.Error()))
+		return
+	}
+	if errors.Is(telErr, store.ErrNotFound) {
+		tel = nil
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"task_id":   id,
+		"children":  children,
+		"attempts":  attempts,
+		"telemetry": tel,
+	})
+}
+
+func (s *Server) handleGetTaskIntegration(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	task, err := s.engine.Store().GetTask(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "task not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, s.redact(err.Error()))
+		return
+	}
+	queue, err := s.engine.Store().ListIntegrationQueue(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, s.redact(err.Error()))
+		return
+	}
+	if queue == nil {
+		queue = []domain.IntegrationItem{}
+	}
+	parentAttempt := task.ReworkCount + 1
+	children, _ := s.engine.Store().ListChildTasks(r.Context(), id, 0)
+	for _, c := range children {
+		if c.ParentAttempt > parentAttempt {
+			parentAttempt = c.ParentAttempt
+		}
+	}
+	cp, cpErr := s.engine.Store().GetIntegrationCheckpoint(r.Context(), id, parentAttempt)
+	if cpErr != nil && !errors.Is(cpErr, store.ErrNotFound) {
+		writeErr(w, http.StatusInternalServerError, s.redact(cpErr.Error()))
+		return
+	}
+	if errors.Is(cpErr, store.ErrNotFound) {
+		cp = nil
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"task_id":    id,
+		"checkpoint": cp,
+		"queue":      queue,
 	})
 }
 

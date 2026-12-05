@@ -17,6 +17,7 @@
     </div>
     <div class="status-pills">
       <span id="sseBadge" class="pill pill-warn">SSE: Connecting</span>
+      <span id="poolBadge" class="pill pill-neutral">Pool: 0/0</span>
       <span id="rssBadge" class="pill pill-neutral">RSS: -- MB</span>
       <span id="ramBadge" class="pill pill-neutral">Host RAM: --</span>
     </div>
@@ -74,16 +75,28 @@
           <div class="tabs">
             <button class="tab active" data-tab="overview">Overview &amp; Ledgers</button>
             <button class="tab" data-tab="hypotheses">Subleads</button>
+            <button class="tab" data-tab="children">Children &amp; Integration</button>
             <button class="tab" data-tab="diff">Git Diff</button>
             <button class="tab" data-tab="evidence">Evidence</button>
           </div>
 
           <div id="tab-overview" class="tab-panel active"></div>
           <div id="tab-hypotheses" class="tab-panel"></div>
+          <div id="tab-children" class="tab-panel"></div>
           <div id="tab-diff" class="tab-panel"></div>
           <div id="tab-evidence" class="tab-panel"></div>
         </div>
       </div>
+    </section>
+
+    <section class="card pool-card">
+      <div class="card-header">
+        <h2>Adaptive Worker Pool &amp; Resource Governor</h2>
+        <span id="poolCapSummary" class="count-badge">0 / 0 slots</span>
+      </div>
+      <div id="poolMetricsGrid" class="kv-grid" style="margin-bottom:10px"></div>
+      <div id="poolSlotsGrid" class="node-grid"></div>
+      <div id="poolDecisionsFeed" class="event-feed" style="max-height:130px"></div>
     </section>
 
     <section class="card nodes-card">

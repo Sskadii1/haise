@@ -828,6 +828,13 @@ func (e *Engine) runComplexAnalysisPhase(ctx context.Context, proj domain.Projec
 				if cachedPlan.PlanSHA256 == "" {
 					cachedPlan.PlanSHA256 = task.SynthesizedPlanHash
 				}
+				if task.State == domain.StateAnalyzing {
+					planTask, pErr := e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StatePlanning, "control_plane", nil)
+					if pErr != nil {
+						return task, nil, planAttempt, pErr
+					}
+					task = planTask
+				}
 				pl.CurrentStep = string(domain.StatePlanning)
 				pl.NextAction = "execute_worker"
 				_ = e.store.UpsertLedgers(ctx, *tl, *pl)
@@ -838,7 +845,10 @@ func (e *Engine) runComplexAnalysisPhase(ctx context.Context, proj domain.Projec
 					BaselineSHA: task.BaselineCommit,
 				})
 				nextTask, err := e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateExecuting, "control_plane", nil)
-				return nextTask, &cachedPlan, planAttempt, err
+				if err != nil {
+					return task, nil, planAttempt, err
+				}
+				return nextTask, &cachedPlan, planAttempt, nil
 			}
 		}
 	}
@@ -880,8 +890,11 @@ func (e *Engine) runComplexAnalysisPhase(ctx context.Context, proj domain.Projec
 		BaselineSHA: task.BaselineCommit,
 	})
 
-	task, err = e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateExecuting, "control_plane", nil)
-	return task, res.Decision.SynthesizedPlan, attempt, err
+	nextTask, err := e.store.TransitionTaskFenced(ctx, task.ID, task.LeaseToken, domain.StateExecuting, "control_plane", nil)
+	if err != nil {
+		return task, nil, attempt, err
+	}
+	return nextTask, res.Decision.SynthesizedPlan, attempt, nil
 }
 
 func (e *Engine) handleExecutionFailure(ctx context.Context, task domain.Task, tl *domain.TaskLedger, pl *domain.ProgressLedger, step, errMsg, diffHash string) {
