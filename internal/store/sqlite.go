@@ -32,6 +32,10 @@ var (
 	ErrApprovalMismatch     = errors.New("approval binding does not match current commit or artifact hash")
 	ErrInvalidCommitment    = errors.New("invalid commitment hash or baseline commit")
 	ErrInvalidEvidence      = errors.New("invalid verification evidence record")
+	ErrDuplicateResult      = errors.New("duplicate accepted child result")
+	ErrUnauthorizedScope    = errors.New("unauthorized modification scope")
+	ErrMissingDependency    = errors.New("missing child task dependency")
+	ErrInvalidArtifact      = errors.New("missing or tampered artifact reference")
 )
 
 // SQLiteStore implements durable state persistence on top of SQLite WAL mode.
@@ -81,6 +85,10 @@ func OpenSQLite(dbPath string) (*SQLiteStore, error) {
 	if err := migrateV3(db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate v3: %w", err)
+	}
+	if err := migrateV4(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate v4: %w", err)
 	}
 
 	return &SQLiteStore{
@@ -1792,6 +1800,9 @@ func (s *SQLiteStore) RecoverInFlightTasks(ctx context.Context, localOwnerPrefix
 		}
 		s.broadcast(ev)
 		recovered = append(recovered, curr)
+	}
+	if err := s.recoverP3InFlight(ctx, localOwnerPrefix, now); err != nil {
+		return nil, err
 	}
 	return recovered, nil
 }

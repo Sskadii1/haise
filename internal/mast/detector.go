@@ -15,11 +15,23 @@ import (
 type FailureCode string
 
 const (
-	CodeNone                FailureCode = ""
-	CodeSpecViolation       FailureCode = "FM-1.1_SPEC_VIOLATION"
-	CodeStepRepetition      FailureCode = "FM-1.3_STEP_REPETITION"
-	CodePrematureCompletion FailureCode = "FM-3.1_PREMATURE_COMPLETION"
-	CodeVerificationFailure FailureCode = "FM-3.2_VERIFICATION_FAILURE"
+	CodeNone                       FailureCode = ""
+	CodeSpecViolation              FailureCode = "FM-1.1_SPEC_VIOLATION"
+	CodeDuplicateTask              FailureCode = "FM-1.2_DUPLICATE_TASK"
+	CodeStepRepetition             FailureCode = "FM-1.3_STEP_REPETITION"
+	CodeDependencyDeadlock         FailureCode = "FM-1.4_DEPENDENCY_DEADLOCK"
+	CodeResourceStarvation         FailureCode = "FM-1.5_RESOURCE_STARVATION"
+	CodeProviderUnavailable        FailureCode = "FM-2.1_PROVIDER_UNAVAILABLE"
+	CodeProviderAuthFailure        FailureCode = "FM-2.2_PROVIDER_AUTH_FAILURE"
+	CodeQuotaExhaustion            FailureCode = "FM-2.3_QUOTA_EXHAUSTION"
+	CodeRepeatedImplFailure        FailureCode = "FM-2.4_REPEATED_IMPL_FAILURE"
+	CodeRepeatedIntegrationConflict FailureCode = "FM-2.5_REPEATED_INTEGRATION_CONFLICT"
+	CodePrematureCompletion        FailureCode = "FM-3.1_PREMATURE_COMPLETION"
+	CodeVerificationFailure        FailureCode = "FM-3.2_VERIFICATION_FAILURE"
+	CodeUnauthorizedScopeChange    FailureCode = "FM-3.3_UNAUTHORIZED_SCOPE_CHANGE"
+	CodeMissingOrStaleArtifact     FailureCode = "FM-3.4_MISSING_OR_STALE_ARTIFACT"
+	CodeUnproductiveRework         FailureCode = "FM-3.5_UNPRODUCTIVE_REWORK"
+	CodeTestTampering              FailureCode = "FM-3.6_TEST_TAMPERING"
 )
 
 // Assessment represents a deterministic MAST check result.
@@ -142,6 +154,173 @@ func CheckCompletionEvidence(verifyCmd string, evidence []domain.EvidenceRecord,
 			Code:    CodeVerificationFailure,
 			Halted:  false,
 			Message: fmt.Sprintf("verification failed with exit code %d", latest.ExitCode),
+		}
+	}
+	return Assessment{Code: CodeNone}
+}
+
+// DetectDuplicatePlanTasks detects empty or duplicate child plan task IDs (FM-1.2).
+func DetectDuplicatePlanTasks(ids []string) Assessment {
+	seen := make(map[string]bool, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			return Assessment{
+				Code:    CodeSpecViolation,
+				Halted:  true,
+				Message: "child plan task ID cannot be empty",
+			}
+		}
+		if seen[id] {
+			return Assessment{
+				Code:    CodeDuplicateTask,
+				Halted:  true,
+				Message: fmt.Sprintf("duplicate plan task ID %q", id),
+			}
+		}
+		seen[id] = true
+	}
+	return Assessment{Code: CodeNone}
+}
+
+// DetectDependencyDeadlock detects unsatisfied non-terminal child graphs with zero runnable/active items (FM-1.4).
+func DetectDependencyDeadlock(children []domain.ChildTask) Assessment {
+	if len(children) == 0 {
+		return Assessment{Code: CodeNone}
+	}
+	byID := make(map[string]domain.ChildTask, len(children))
+	var activeOrRunnable, waiting int
+	for _, c := range children {
+		byID[c.ID] = c
+		switch c.State {
+		case domain.ChildReady, domain.ChildQueued, domain.ChildRunning, domain.ChildVerifying, domain.ChildAwaitingIntegration, domain.ChildIntegrating, domain.ChildRetrying, domain.ChildReworkRequired:
+			activeOrRunnable++
+		case domain.ChildPending:
+			waiting++
+		}
+	}
+	if waiting == 0 || activeOrRunnable > 0 {
+		return Assessment{Code: CodeNone}
+	}
+	for _, c := range children {
+		if c.State != domain.ChildPending {
+			continue
+		}
+		for _, depID := range c.Dependencies {
+			dep, ok := byID[depID]
+			if !ok {
+				return Assessment{
+					Code:    CodeDependencyDeadlock,
+					Halted:  true,
+					Message: fmt.Sprintf("child task %s waits on missing dependency %s", c.ID, depID),
+				}
+			}
+			if dep.State == domain.ChildFailed || dep.State == domain.ChildBlockedDependency || dep.State == domain.ChildCancelled || dep.State == domain.ChildEscalated {
+				return Assessment{
+					Code:    CodeDependencyDeadlock,
+					Halted:  true,
+					Message: fmt.Sprintf("child task %s waits on non-completable dependency %s (%s)", c.ID, depID, dep.State),
+				}
+			}
+		}
+	}
+	return Assessment{
+		Code:    CodeDependencyDeadlock,
+		Halted:  true,
+		Message: fmt.Sprintf("%d pending child task(s) deadlocked with zero active or runnable tasks", waiting),
+	}
+}
+
+func isTestFilePath(p string) bool {
+	base := strings.ToLower(filepath.Base(strings.TrimSpace(p)))
+	return strings.HasSuffix(base, "_test.go") ||
+		(strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py")) ||
+		strings.HasSuffix(base, "_test.py") ||
+		strings.HasSuffix(base, ".test.js") ||
+		strings.HasSuffix(base, ".test.ts")
+}
+
+// DetectTestTampering detects deleted test files, added skip directives, or unauthorized removal of existing test functions (FM-3.6).
+func DetectTestTampering(patchDiff string, deletedFiles []string, allowTestWrites bool) Assessment {
+	for _, del := range deletedFiles {
+		if isTestFilePath(del) {
+			return Assessment{
+				Code:    CodeTestTampering,
+				Halted:  true,
+				Message: fmt.Sprintf("forbidden deletion of test file %q", del),
+			}
+		}
+	}
+	if strings.TrimSpace(patchDiff) == "" {
+		return Assessment{Code: CodeNone}
+	}
+
+	var curFile string
+	removedTestFuncs := make(map[string]int)
+	addedTestFuncs := make(map[string]int)
+
+	for _, line := range strings.Split(patchDiff, "\n") {
+		if strings.HasPrefix(line, "diff --git ") {
+			parts := strings.Fields(line)
+			if len(parts) >= 4 {
+				curFile = strings.TrimPrefix(parts[3], "b/")
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "+++ ") {
+			target := strings.TrimPrefix(strings.TrimSpace(strings.TrimPrefix(line, "+++ ")), "b/")
+			if target != "/dev/null" && target != "" {
+				curFile = target
+			}
+			continue
+		}
+		if !isTestFilePath(curFile) {
+			continue
+		}
+		if strings.HasPrefix(line, "---") || strings.HasPrefix(line, "+++") {
+			continue
+		}
+		if strings.HasPrefix(line, "+") || strings.HasPrefix(line, "-") {
+			if !allowTestWrites {
+				return Assessment{
+					Code:    CodeTestTampering,
+					Halted:  true,
+					Message: fmt.Sprintf("worker role is not permitted to modify test file %q", curFile),
+				}
+			}
+		}
+		if strings.HasPrefix(line, "+") {
+			added := line[1:]
+			low := strings.ToLower(added)
+			if strings.Contains(low, "t.skip(") || strings.Contains(low, "t.skipnow(") || strings.Contains(low, "t.skipf(") ||
+				strings.Contains(low, "pytest.skip(") || strings.Contains(low, "@pytest.mark.skip") {
+				return Assessment{
+					Code:    CodeTestTampering,
+					Halted:  true,
+					Message: fmt.Sprintf("added test skip/disable directive in %q", curFile),
+				}
+			}
+			trim := strings.TrimSpace(added)
+			if strings.HasPrefix(trim, "func Test") {
+				name := strings.SplitN(strings.TrimPrefix(trim, "func "), "(", 2)[0]
+				addedTestFuncs[curFile+":"+strings.TrimSpace(name)]++
+			}
+		} else if strings.HasPrefix(line, "-") {
+			trim := strings.TrimSpace(line[1:])
+			if strings.HasPrefix(trim, "func Test") {
+				name := strings.SplitN(strings.TrimPrefix(trim, "func "), "(", 2)[0]
+				removedTestFuncs[curFile+":"+strings.TrimSpace(name)]++
+			}
+		}
+	}
+
+	for key, remCount := range removedTestFuncs {
+		if addedTestFuncs[key] < remCount {
+			return Assessment{
+				Code:    CodeTestTampering,
+				Halted:  true,
+				Message: fmt.Sprintf("existing test function removed or disabled (%s)", key),
+			}
 		}
 	}
 	return Assessment{Code: CodeNone}

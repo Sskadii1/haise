@@ -239,6 +239,7 @@ const (
 	ApprovalApproved        ApprovalStatus = "approved"
 	ApprovalRejected        ApprovalStatus = "rejected"
 	ApprovalReworkRequested ApprovalStatus = "rework_requested"
+	ApprovalSuperseded      ApprovalStatus = "superseded"
 )
 
 // ApprovalRecord tracks mandatory approval gates bound to commit, plan, artifact, and lease token.

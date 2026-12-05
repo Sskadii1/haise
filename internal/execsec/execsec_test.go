@@ -549,3 +549,22 @@ func TestCanonicalSpecSHA256Determinism(t *testing.T) {
 		t.Fatalf("expected SpecSHA256 to change when ReadOnlyWorkspace changes")
 	}
 }
+
+func TestLinuxNamespaceProbeReportsPerProcessLimitScopeAndSymlinkCacheRejected(t *testing.T) {
+	ctx := context.Background()
+	ns := NewLinuxNamespaceBackend()
+	st := ns.Probe(ctx)
+	if !st.Available || st.AggregateLimitsEnforced || !strings.Contains(st.LimitScopeNote, "per-process prlimit") {
+		t.Fatalf("unexpected linux-ns Probe limit metadata: %+v", st)
+	}
+
+	tmpCacheRoot := t.TempDir()
+	outside := t.TempDir()
+	linkCache := filepath.Join(tmpCacheRoot, "haise")
+	if err := os.Symlink(outside, linkCache); err != nil {
+		t.Fatal(err)
+	}
+	if isOwnedRealDir(linkCache) {
+		t.Fatalf("expected symlinked cache parent %s to be rejected by isOwnedRealDir", linkCache)
+	}
+}

@@ -58,3 +58,25 @@ func TestPrematureCompletionDetection(t *testing.T) {
 		t.Fatalf("expected clean check with passing evidence, got %+v", resOK)
 	}
 }
+
+func TestP3MASTDetectors(t *testing.T) {
+	if res := DetectDuplicatePlanTasks([]string{"t1", "t1"}); !res.Halted || res.Code != CodeDuplicateTask {
+		t.Fatalf("expected duplicate task detection, got %+v", res)
+	}
+
+	deadlocked := []domain.ChildTask{
+		{ID: "c1", State: domain.ChildFailed},
+		{ID: "c2", State: domain.ChildPending, Dependencies: []string{"c1"}},
+	}
+	if res := DetectDependencyDeadlock(deadlocked); !res.Halted || res.Code != CodeDependencyDeadlock {
+		t.Fatalf("expected deadlock detection, got %+v", res)
+	}
+
+	tamperDiff := "diff --git a/app_test.go b/app_test.go\n--- a/app_test.go\n+++ b/app_test.go\n@@ -1,3 +1,4 @@\n func TestFoo(t *testing.T) {\n+\tt.Skip(\"hide\")\n }\n"
+	if res := DetectTestTampering(tamperDiff, nil, true); !res.Halted || res.Code != CodeTestTampering {
+		t.Fatalf("expected test tampering skip detection, got %+v", res)
+	}
+	if res := DetectTestTampering("", []string{"app_test.go"}, true); !res.Halted || res.Code != CodeTestTampering {
+		t.Fatalf("expected test deletion detection, got %+v", res)
+	}
+}

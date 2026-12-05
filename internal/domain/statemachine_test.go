@@ -86,3 +86,20 @@ func TestIllegalAndTerminalTransitionsRejected(t *testing.T) {
 		t.Fatalf("AWAITING_APPROVAL must not be terminal")
 	}
 }
+
+func TestChildStateMachineTransitions(t *testing.T) {
+	steps := []ChildTaskState{
+		ChildPending, ChildQueued, ChildRunning, ChildVerifying, ChildAwaitingIntegration, ChildIntegrating, ChildCompleted,
+	}
+	for i := 0; i < len(steps)-1; i++ {
+		if err := ValidateChildTransition(steps[i], steps[i+1]); err != nil {
+			t.Fatalf("expected valid child transition %s -> %s: %v", steps[i], steps[i+1], err)
+		}
+	}
+	if err := ValidateChildTransition(ChildPending, ChildCompleted); err == nil {
+		t.Fatal("expected illegal child transition PENDING -> COMPLETED to be rejected")
+	}
+	if !IsChildTerminal(ChildBlockedDependency) || IsChildTerminal(ChildAwaitingIntegration) {
+		t.Fatal("unexpected terminal classification for child states")
+	}
+}
