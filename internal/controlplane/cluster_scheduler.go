@@ -304,7 +304,14 @@ func (s *ClusterScheduler) PollWorkForNode(ctx context.Context, nodeID string, r
 
 	lastReason := "no ready child tasks"
 	for _, parent := range execTasks {
-		ready, rErr := s.store.ListReadyChildTasks(ctx, parent.ID, 0)
+		allChildren, _ := s.store.ListChildTasks(ctx, parent.ID, 0)
+		activeAttempt := 0
+		for _, ch := range allChildren {
+			if ch.ParentAttempt > activeAttempt {
+				activeAttempt = ch.ParentAttempt
+			}
+		}
+		ready, rErr := s.store.ListReadyChildTasks(ctx, parent.ID, activeAttempt)
 		if rErr != nil || len(ready) == 0 {
 			continue
 		}
@@ -330,10 +337,12 @@ func (s *ClusterScheduler) PollWorkForNode(ctx context.Context, nodeID string, r
 		if pErr != nil {
 			continue
 		}
-		allChildren, _ := s.store.ListChildTasks(ctx, parent.ID, 0)
 		byChildID := make(map[string]domain.ChildTask, len(allChildren))
 		artPaths := make(map[string]string, len(allChildren))
 		for _, ch := range allChildren {
+			if activeAttempt > 0 && ch.ParentAttempt != activeAttempt {
+				continue
+			}
 			byChildID[ch.ID] = ch
 			if ch.ArtifactID != "" {
 				artPaths[ch.ID] = ch.ArtifactID

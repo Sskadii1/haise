@@ -424,17 +424,21 @@ func (s *SQLiteStore) PromoteReadyChildTasks(ctx context.Context, parentTaskID s
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	rows, err := tx.QueryContext(
-		ctx,
-		`SELECT `+childTaskSelectCols+` FROM child_tasks c
-		 WHERE c.parent_task_id = ? AND c.parent_attempt = ? AND c.state IN (?, ?)
+	promoQuery := `SELECT ` + childTaskSelectCols + ` FROM child_tasks c
+		 WHERE c.parent_task_id = ?`
+	promoArgs := []any{parentTaskID}
+	if parentAttempt > 0 {
+		promoQuery += ` AND c.parent_attempt = ?`
+		promoArgs = append(promoArgs, parentAttempt)
+	}
+	promoQuery += ` AND c.state IN (?, ?)
 		   AND NOT EXISTS (
 		     SELECT 1 FROM child_task_dependencies d
 		     JOIN child_tasks dep ON d.depends_on_child_id = dep.id
 		     WHERE d.child_task_id = c.id AND dep.state != ?
-		   )`,
-		parentTaskID, parentAttempt, string(domain.ChildPending), string(domain.ChildReady), string(domain.ChildCompleted),
-	)
+		   )`
+	promoArgs = append(promoArgs, string(domain.ChildPending), string(domain.ChildReady), string(domain.ChildCompleted))
+	rows, err := tx.QueryContext(ctx, promoQuery, promoArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -471,23 +475,27 @@ func (s *SQLiteStore) PromoteReadyChildTasks(ctx context.Context, parentTaskID s
 	return s.attachChildDeps(ctx, promoted)
 }
 
-// ListReadyChildTasks returns QUEUED child tasks whose upstream dependencies are ALL COMPLETED.
+// ListReadyChildTasks returns QUEUED child tasks whose upstream dependencies are ALL COMPLETED (optionally filtered by parentAttempt if > 0).
 func (s *SQLiteStore) ListReadyChildTasks(ctx context.Context, parentTaskID string, parentAttempt int) ([]domain.ChildTask, error) {
 	if _, err := s.PromoteReadyChildTasks(ctx, parentTaskID, parentAttempt); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(
-		ctx,
-		`SELECT `+childTaskSelectCols+` FROM child_tasks c
-		 WHERE c.parent_task_id = ? AND c.parent_attempt = ? AND c.state = ?
+	readyQuery := `SELECT ` + childTaskSelectCols + ` FROM child_tasks c
+		 WHERE c.parent_task_id = ?`
+	readyArgs := []any{parentTaskID}
+	if parentAttempt > 0 {
+		readyQuery += ` AND c.parent_attempt = ?`
+		readyArgs = append(readyArgs, parentAttempt)
+	}
+	readyQuery += ` AND c.state = ?
 		   AND NOT EXISTS (
 		     SELECT 1 FROM child_task_dependencies d
 		     JOIN child_tasks dep ON d.depends_on_child_id = dep.id
 		     WHERE d.child_task_id = c.id AND dep.state != ?
 		   )
-		 ORDER BY c.priority DESC, c.created_at ASC, c.id ASC`,
-		parentTaskID, parentAttempt, string(domain.ChildQueued), string(domain.ChildCompleted),
-	)
+		 ORDER BY c.priority DESC, c.created_at ASC, c.id ASC`
+	readyArgs = append(readyArgs, string(domain.ChildQueued), string(domain.ChildCompleted))
+	rows, err := s.db.QueryContext(ctx, readyQuery, readyArgs...)
 	if err != nil {
 		return nil, err
 	}
