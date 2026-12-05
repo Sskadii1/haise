@@ -21,7 +21,8 @@
   - P1 checkpoint (`feat/haise-p0-p1-mvp`): `6bcfbb49ba4d5bd6f7b57eadb242ba5f923bc9b4`
   - P2 recovered implementation: `2f140fb561aeac442864659f2a351ccacb9e7afe`
   - P2 remote doc checkpoint (`feat/haise-p2-dual-sublead`, base for P2.5): `f56dbb1cb61572977f2db867c64ea2aa3cf5b7b4`
-- **Stacked Draft PR #3:** *(Pending creation & sync in commit step)*
+- **Implementation Commit SHA:** `0dd5b51a591dda80af508b60497226ea452dfa82`
+- **Stacked Draft PR #3:** Open/Unmerged targeting `feat/haise-p2-dual-sublead` (`https://github.com/Sskadii1/haise/pull/3`)
 
 ---
 

@@ -1,7 +1,7 @@
 # HAISE V9 Project Memory & Milestone Log
 
 ## Current Status Summary
-- **Active Branch:** `feat/haise-p25-execution-hardening` (stacked on P2 checkpoint `feat/haise-p2-dual-sublead` @ `f56dbb1`; Draft PR #1 & Stacked Draft PR #2 open and unmerged; `main` untouched at `c7e84a2270080e8663cc4269876d90dc160f27ab`)
+- **Active Branch:** `feat/haise-p25-execution-hardening` (implementation commit `0dd5b51a591dda80af508b60497226ea452dfa82`, stacked on P2 checkpoint `feat/haise-p2-dual-sublead` @ `f56dbb1`; Draft PR #1, Stacked Draft PR #2, and Stacked Draft PR #3 [`https://github.com/Sskadii1/haise/pull/3`] open and unmerged; `main` untouched at `c7e84a2270080e8663cc4269876d90dc160f27ab`)
 - **Completed Phases:** **P0** (Upstream & Environment Audit), **P1** (Minimal Working Runtime MVP + Hardening), **P2** (`P2_RECOVERED_REMOTE_VERIFIED` / `P2_CONDITIONAL_PASS`), **P2.5** (**`P25_CONDITIONAL_PASS`**: `P25_SECURITY_MOCK_VALIDATED` + `P25_SANDBOX_VALIDATED` for `linux-ns`; `docker` `SANDBOX_BLOCKER` [no local image]; live CLIs `P25_BLOCKED` / `CONFIG_BLOCKER` on `devbox`)
 - **Next Recommended Phase:** **P3** (Resource-Aware Elastic Worker Pool 1–4 over `SynthesizedEngineeringPlan`) + Live-CLI / Docker Sandbox Validation on Node B / Node C
 
