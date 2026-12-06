@@ -36,11 +36,11 @@ Verified directly against commit `0e51c1a7c7f3de1fb74f6052f80bd4a97bcef7bc` (`go
 
 ### Reproducible `linux/amd64` Build Command
 
-Run inside a clean clone of branch `feat/haise-p4-distributed-cluster` (`go >= 1.26.0`, no CGO toolchain needed):
+Run inside a clean clone of branch `fix/haise-p4b1-browser-auth-tls` (or `feat/haise-p4-distributed-cluster` once merged; `go >= 1.26.0`, no CGO toolchain needed):
 
 ```bash
-git fetch origin feat/haise-p4-distributed-cluster
-git checkout feat/haise-p4-distributed-cluster
+git fetch origin fix/haise-p4b1-browser-auth-tls
+git checkout fix/haise-p4b1-browser-auth-tls
 
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
   -trimpath -buildvcs=false -ldflags="-s -w -buildid=" \
@@ -49,12 +49,22 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
 sha256sum haise
 ```
 
-**Observed Reproducible Reference (`go version go1.26.0 linux/amd64`):**
-- Binary size: `13,664,382` bytes (`14M`), statically linked stripped ELF x86-64.
-- Verified SHA-256 (`0e51c1a7c7f3de1fb74f6052f80bd4a97bcef7bc`):
-  `0a0faa30155e906dbf05731144db8d2f36f0ef7f336c948987a5a667a560fd3a`
+**Observed Reproducible Reference (`go version go1.26.0 linux/amd64`, P4B.1 hotfix):**
+- Binary size: `13,697,150` bytes (`14M`), statically linked stripped ELF x86-64.
+- Verified SHA-256 (`fix/haise-p4b1-browser-auth-tls`):
+  `b947cfac42f01e46d90e6f03cffe5da6d94c94478282b24c92df2cd061031f1b`
 
 Place the built `haise` binary outside git worktrees (for example `/usr/local/bin/haise` or `~/.local/bin/haise` with `chmod 0755`), and **never** commit binaries inside the repository.
+
+### Windows 11 + WSL2 Legion One-Command Launcher (PowerShell 5.1+)
+
+On Lenovo Legion 5 (Windows 11 + Ubuntu 24.04 WSL2), launch/attach to the WSL2 Control Plane (`127.0.0.1:8443`, `--workers 1 --local-workers 0`, preserving existing SQLite DB, `auth.token`, and PKI) and run sanitized TLS 1.3 + dashboard route verification in one PowerShell command:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\p4b_legion_launcher.ps1
+```
+
+See [`docs/P4B1_BROWSER_AUTH_TLS_ANALYSIS.md`](P4B1_BROWSER_AUTH_TLS_ANALYSIS.md) for the root cause analysis of the pre-hotfix Chrome auth loop and Windows Schannel `CRYPT_E_NO_REVOCATION_CHECK` (`0x80092012`) plus the Tailscale HTTPS (`tailscale cert`) sustainable PKI path.
 
 ---
 
@@ -264,7 +274,7 @@ Confirm from discovery output:
 3. `wsl_mode` is `native_linux` or `wsl2` (if WSL2, verify Tailscale reaches `<LEGION_TS_IP>:8443`).
 
 ### Step B3 — Build or Verify `haise` Binary on Desktop
-Build/verify `haise` (`0.4.0-p4a`, SHA-256 `0a0faa30155e906dbf05731144db8d2f36f0ef7f336c948987a5a667a560fd3a`) at `/usr/local/bin/haise`. Run `haise doctor | jq .` and check `linux-ns` readiness.
+Build/verify `haise` (`0.4.0-p4a`, P4B.1 SHA-256 `b947cfac42f01e46d90e6f03cffe5da6d94c94478282b24c92df2cd061031f1b`) at `/usr/local/bin/haise`. Run `haise doctor | jq .` and check `linux-ns` readiness.
 
 ### Step B4 — Prepare Runner Directory & Check Clock Skew
 ```bash
@@ -348,11 +358,12 @@ Use **Node A (ThinkBook)** and your smartphone purely as remote HTTPS UI clients
    - Copy **only** public `ca.crt` from Legion (`$HOME/.haise-cp/pki/ca.crt`).
    - Import `ca.crt` into the browser or user certificate store as trusted CA (on ThinkBook Chrome/Edge/Firefox user trust store; on iOS/Android user CA profile for dev testing). **Never** disable TLS verification or bypass browser warnings if hostname doesn't match SAN — regenerate PKI with exact SANs instead (Step A5).
 3. **Connect to Dashboard:**
-   - Open `https://<LEGION_TS_IP>:8443/` (or `https://<LEGION_MAGICDNS>:8443/`).
-   - Unauthenticated API access fails closed (`401`); enter Legion's `<CP_DATA_DIR>/auth.token` once at the prompt (`internal/ui/static/app.js` stores the bearer token in browser `localStorage.haise_token`).
+   - Open `https://<LEGION_TS_IP>:8443/` (or `https://127.0.0.1:8443/` locally on Legion).
+   - The dashboard loads in `UNAUTHENTICATED` state without firing any `/api/v1/*` requests or SSE streams and displays a dedicated masked **Operator Sign In** form (zero browser `prompt()` popups).
+   - Paste Legion's `<CP_DATA_DIR>/auth.token` once and click **Sign In**; HAISE validates it against `/api/v1/health`, keeps it strictly in tab-scoped `sessionStorage` (never `localStorage`, never URL query strings), and opens header-authenticated SSE streaming.
 4. **Verify Mobile/Client Controls:**
-   - Check live SSE stream updates (`Connected`), **Cluster & Remote Nodes** panel (`desktop-worker` online with `max_workers=1`, `providers=mock`), **Adaptive Worker Pool & Resource Governor** (`local_workers_cap=0`), Task list, Diff, and Approval actions.
-   - Sign out / clear `localStorage` (`localStorage.removeItem('haise_token')`) if testing from any shared browser.
+   - Check live SSE stream updates (`SSE: Connected`), **Cluster & Remote Nodes** panel, **Adaptive Worker Pool & Resource Governor** (`Pool: 0/0 (req 0)` / remote-only notice on Legion), Task list, Diff, and Approval actions.
+   - Click **Log Out** in the top bar when finished (clears `sessionStorage`, aborts SSE & polling, and scrubs visible state).
 
 ---
 
@@ -411,18 +422,19 @@ Populate **after** running D1–D3 on real ThinkBook, Legion 5, and Desktop hard
 
 ---
 
-## Section E. Troubleshooting (11 Known Failure Modes)
+## Section E. Troubleshooting (12 Known Failure Modes)
 
 | # | Symptom / Error | Root Cause | Remediation |
 | :-: | :--- | :--- | :--- |
 | **1** | `ValidateServerBind`: server refuses to start on `0.0.0.0`, `::`, LAN IP (`192.168.*`), or `--node-role client_only` | Fail-closed network policy (`internal/policy/policy.go`) restricts remote binds to Tailscale `100.64.0.0/10` or loopback `127.0.0.1`/`::1` | Pass Legion's exact `<LEGION_TS_IP>:8443` and `--node-role control_plane`. Ensure Tailscale is `Running`. |
-| **2** | `x509: certificate relies on legacy Common Name` / unknown CA / missing `--ca-cert` on `haise status` | Server cert lacks `<LEGION_TS_IP>` or `<LEGION_MAGICDNS>` SAN, or subcommand (`status`/`pool`/`project`/`task`) ignores `--ca-cert` | Regenerate PKI with `--hosts "<LEGION_TS_IP>,<LEGION_MAGICDNS>,127.0.0.1,localhost"` and run `export HAISE_CA_CERT=/path/to/ca.crt`. |
-| **3** | TLS expired after 24h, or Runner logs `node token expired` (`401`) | `haise pki generate` certs (`transport/tls.go`) and `node_token` (`sqlite_p4.go`) default to **24h TTL** | Re-generate PKI + redistribute `ca.crt`, or run `haise node rotate-token <node-id>` (or re-enroll if already expired). |
+| **2** | `x509: certificate relies on legacy Common Name` / unknown CA / missing `--ca-cert` on `haise status` | Server cert lacks `<LEGION_TS_IP>` or `<LEGION_MAGICDNS>` SAN, or subcommand (`status`/`pool`/`project`/`task`) ignores `--ca-cert` | Regenerate PKI with `--hosts "<LEGION_TS_IP>,<LEGION_MAGICDNS>,127.0.0.1,localhost" --force` and run `export HAISE_CA_CERT=/path/to/ca.crt`. |
+| **3** | TLS expired after 24h, or Runner logs `node token expired` (`401`) | `haise pki generate` certs default to 24h (`--valid-days 1`, configurable up to 365; never silently overwrites without `--force`) and `node_token` defaults to **24h TTL** | Explicitly rotate PKI (`haise pki generate ... --valid-days 30 --force`) + redistribute `ca.crt`, or run `haise node rotate-token <node-id>` (or re-enroll if already expired). |
 | **4** | Cert rejected as "not yet valid" or leases expire immediately upon assignment | Clock skew between Legion CP and Desktop Runner | Check `bash ./scripts/p4b_discover_node.sh --control-plane ...` (`clock_skew_sec`), sync NTP (`timedatectl set-ntp true` / `wsl --shutdown` on Windows). |
 | **5** | `haise node enroll` fails with invalid/expired/used enrollment token | `enr_...` tokens are single-use and expire after `--ttl-seconds` (default `900s`) | Mint a fresh token on Legion via `haise node enroll-token` and enroll immediately. |
-| **6** | `go build ./cmd/haise` fails on Windows (`syscall.Kill`, `Setpgid`, `NewLinuxNamespaceBackend` undefined) | HAISE execution isolation is Linux-only | Compile & run inside **WSL2 Ubuntu Linux** (`CGO_ENABLED=0 GOOS=linux GOARCH=amd64`). Use native Windows strictly for ThinkBook browser access. |
+| **6** | `go build ./cmd/haise` fails on Windows (`syscall.Kill`, `Setpgid`, `NewLinuxNamespaceBackend` undefined) | HAISE execution isolation is Linux-only | Compile & run inside **WSL2 Ubuntu Linux** (`CGO_ENABLED=0 GOOS=linux GOARCH=amd64`). Use native Windows strictly for ThinkBook browser access or PowerShell launcher. |
 | **7** | `linux-ns` reports unavailable (`EPERM` / AppArmor) on Ubuntu 24.04 | `kernel.apparmor_restrict_unprivileged_userns=1` or `kernel.unprivileged_userns_clone=0` blocks unprivileged user namespaces | Check `sysctl` flags with `p4b_discover_node.sh`; grant an AppArmor userns profile to `/usr/local/bin/haise` or configure Docker sandbox (`HAISE_SANDBOX_DOCKER_IMAGE`). |
 | **8** | Sandboxed `go test` fails with `go: command not found` while `which go` works interactively | Go was installed under `$HOME` (`~/go` / `~/.local`); `linux-ns` excludes `/home` | Reinstall/symlink Go under `/usr/local/go` and confirm `go_in_home_warning=false` in `p4b_discover_node.sh`. |
 | **9** | Node remains idle with `AGGREGATE_LIMITS_REQUIRED: ... lacks delegated cgroup v2` | `--require-aggregate-limits` was enabled while `aggregate_limits_enforced=false` | Either omit `--require-aggregate-limits` for initial P4B (`prlimit` isolation still active), or run Runner under `systemd` with `Delegate=yes`. |
 | **10** | Tasks remain queued (`ADMISSION_DEFERRED_MEMORY`) or Legion 8 GB host swaps | Host available RAM dropped below Legion `ResourceGovernor` reserved headroom (`max(2048 MiB, 20%)`) | Keep `--local-workers 0` on Legion, close heavy browser tabs/IDEs on 8 GB Legion, or check `/api/v1/pool`. |
 | **11** | Desktop/ThinkBook cannot reach `https://<LEGION_TS_IP>:8443` or WSL2 Runner unreachable | Tailscale ACL denies `:8443`, host firewall blocks `tailscale0`, or WSL2 NAT mode drops Tailscale routing | Apply Section 5 ACLs, allow inbound TCP `8443` on `tailscale0`, or enable WSL2 `networkingMode=mirrored` in `.wslconfig`. |
+| **12** | Windows `curl.exe` fails with `CRYPT_E_NO_REVOCATION_CHECK` (`0x80092012`), HTTP `000` | Built-in Windows `curl.exe` uses Schannel, which requires online CRL/OCSP revocation endpoints absent on offline local dev CAs | Never pass `curl -k` or disable Windows revocation globally. Use `scripts/p4b_legion_launcher.ps1` (verifies via WSL2 OpenSSL `curl` + `haise status`), or switch to `tailscale cert` publicly trusted HTTPS certs for native Schannel compatibility (see [`P4B1_BROWSER_AUTH_TLS_ANALYSIS.md`](P4B1_BROWSER_AUTH_TLS_ANALYSIS.md)). |

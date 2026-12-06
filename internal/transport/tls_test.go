@@ -1,11 +1,17 @@
 package transport
 
 import (
+	"bytes"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
+	"time"
 )
 
 func TestTLS13AndMTLSValidationAndFailClosed(t *testing.T) {
@@ -80,5 +86,80 @@ func TestTLS13AndMTLSValidationAndFailClosed(t *testing.T) {
 	wrongCAClient := &http.Client{Transport: &http.Transport{TLSClientConfig: wrongCACfg}}
 	if _, err := wrongCAClient.Get(srv.URL); err == nil {
 		t.Fatalf("expected untrusted server CA to fail TLS verification")
+	}
+}
+
+func TestGeneratePKIRefusesSilentOverwriteAndDeduplicatesSANs(t *testing.T) {
+	pkiDir := t.TempDir()
+	pki, err := GeneratePKI(PKIOptions{
+		Dir:      pkiDir,
+		Hosts:    []string{"127.0.0.1", "localhost", "LOCALHOST", "127.0.0.1", "legion.tail.ts.net"},
+		ValidFor: 7 * 24 * time.Hour,
+		Force:    false,
+	})
+	if err != nil {
+		t.Fatalf("initial GeneratePKI failed: %v", err)
+	}
+
+	caRaw, err := os.ReadFile(pki.CACertPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caBlock, _ := pem.Decode(caRaw)
+	caCert, err := x509.ParseCertificate(caBlock.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !caCert.IsCA || !caCert.BasicConstraintsValid || !caCert.MaxPathLenZero || len(caCert.SubjectKeyId) == 0 {
+		t.Fatalf("CA cert missing RFC 5280 constraints: IsCA=%v Basic=%v MaxPathZero=%v SKI=%d",
+			caCert.IsCA, caCert.BasicConstraintsValid, caCert.MaxPathLenZero, len(caCert.SubjectKeyId))
+	}
+
+	srvRaw, err := os.ReadFile(pki.ServerCertPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvBlock, _ := pem.Decode(srvRaw)
+	srvCert, err := x509.ParseCertificate(srvBlock.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if srvCert.IsCA || !srvCert.BasicConstraintsValid {
+		t.Fatalf("leaf cert must have BasicConstraintsValid=true and IsCA=false")
+	}
+	if !bytes.Equal(srvCert.AuthorityKeyId, caCert.SubjectKeyId) {
+		t.Fatalf("leaf AKI must match CA SKI")
+	}
+	if len(srvCert.IPAddresses) != 2 {
+		t.Fatalf("expected deduplicated [127.0.0.1, ::1], got %v", srvCert.IPAddresses)
+	}
+	if len(srvCert.DNSNames) != 2 {
+		t.Fatalf("expected deduplicated [localhost, legion.tail.ts.net], got %v", srvCert.DNSNames)
+	}
+
+	// Second call with Force=false MUST fail without modifying existing private keys or certs.
+	origKey, err := os.ReadFile(pki.ServerKeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = GeneratePKI(PKIOptions{
+		Dir:   pkiDir,
+		Hosts: []string{"127.0.0.1"},
+		Force: false,
+	})
+	if !errors.Is(err, ErrPKIAlreadyExists) {
+		t.Fatalf("expected ErrPKIAlreadyExists on silent overwrite attempt, got %v", err)
+	}
+	afterKey, err := os.ReadFile(pki.ServerKeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(origKey, afterKey) {
+		t.Fatalf("existing server key was unexpectedly modified")
+	}
+
+	// Explicit Force=true succeeds and rotates key.
+	if _, err := GeneratePKI(PKIOptions{Dir: pkiDir, Hosts: []string{"127.0.0.1"}, Force: true}); err != nil {
+		t.Fatalf("explicit Force=true regeneration failed: %v", err)
 	}
 }

@@ -62,7 +62,8 @@ Open `https://127.0.0.1:8443/` (or `http://127.0.0.1:8372/` in loopback HTTP mod
 - [docs/P4_FAILURE_RECOVERY.md](docs/P4_FAILURE_RECOVERY.md) — CP restart preservation, `SIGKILL` failover, drain/resume fallback
 - [docs/P4_BENCHMARK_RESULTS.md](docs/P4_BENCHMARK_RESULTS.md) — `devbox` loopback multi-process TLS 1.3 benchmark tables & failover latency
 - [docs/P4A_COMPLETION_REPORT.md](docs/P4A_COMPLETION_REPORT.md) — Full Phase P4A verification report & `P4A_CONDITIONAL_PASS` classification
-- [docs/P4B_OPERATOR_QUICKSTART.md](docs/P4B_OPERATOR_QUICKSTART.md) — Step-by-step physical operator runbook (`P4B_PHYSICAL_VALIDATION_PENDING`, OS matrix, discovery/acceptance scripts, reproducible build, troubleshooting)
+- [docs/P4B1_BROWSER_AUTH_TLS_ANALYSIS.md](docs/P4B1_BROWSER_AUTH_TLS_ANALYSIS.md) — P4B.1 browser auth loop root cause, header-only SSE, and Windows Schannel TLS analysis (`P4B1_HOTFIX_CANDIDATE_PHYSICAL_VALIDATION_PENDING`)
+- [docs/P4B_OPERATOR_QUICKSTART.md](docs/P4B_OPERATOR_QUICKSTART.md) — Step-by-step physical operator runbook (`P4B_PHYSICAL_VALIDATION_PENDING`, OS matrix, discovery/acceptance/launcher scripts, reproducible build, troubleshooting)
 - [docs/P4B_PHYSICAL_DEPLOYMENT.md](docs/P4B_PHYSICAL_DEPLOYMENT.md) — Physical multi-machine runbook overview (`P4B_PHYSICAL_VALIDATION_PENDING`)
 - [docs/P4C_LIVE_PROVIDER_VALIDATION.md](docs/P4C_LIVE_PROVIDER_VALIDATION.md) — Physical live CLI provider runbook (`P4C_LIVE_PROVIDER_VALIDATION_PENDING`)
 - [docs/P3_WORKER_POOL_SPEC.md](docs/P3_WORKER_POOL_SPEC.md) — P3 bounded 1–4 worker pool, dynamic roles, Schema v4, and observability API/UI/CLI

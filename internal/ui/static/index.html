@@ -6,7 +6,7 @@
   <title>HAISE Control Plane</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
-<body>
+<body data-auth-state="UNAUTHENTICATED">
   <header class="topbar">
     <div class="brand">
       <span class="logo-dot"></span>
@@ -16,14 +16,56 @@
       </div>
     </div>
     <div class="status-pills">
-      <span id="sseBadge" class="pill pill-warn">SSE: Connecting</span>
+      <span id="authBadge" class="pill pill-warn">Auth: UNAUTHENTICATED</span>
+      <span id="sseBadge" class="pill pill-neutral">SSE: Paused</span>
       <span id="poolBadge" class="pill pill-neutral">Pool: 0/0</span>
       <span id="rssBadge" class="pill pill-neutral">RSS: -- MB</span>
       <span id="ramBadge" class="pill pill-neutral">Host RAM: --</span>
+      <button id="btnLogout" type="button" class="btn btn-secondary btn-sm hidden">Log Out</button>
     </div>
   </header>
 
-  <main class="container">
+  <!-- Centralized Operator Authentication Gate -->
+  <section id="authGate" class="auth-gate" aria-label="Operator Authentication">
+    <div class="card auth-card">
+      <div class="card-header">
+        <h2>Operator Sign In</h2>
+        <span id="authGateState" class="state-badge">UNAUTHENTICATED</span>
+      </div>
+      <p class="muted">
+        Enter the operator bearer token from <code>&lt;data-dir&gt;/auth.token</code> on the control plane host.
+        Credentials are verified against <code>/api/v1/health</code> before loading dashboard state, kept only in this tab session, and never sent in URLs.
+      </p>
+      <div id="authMessage" class="auth-alert hidden" role="alert" aria-live="polite"></div>
+      <form id="authForm" autocomplete="off">
+        <label for="authTokenInput">
+          Operator Bearer Token
+          <input
+            id="authTokenInput"
+            name="token"
+            type="password"
+            autocomplete="off"
+            autocorrect="off"
+            autocapitalize="off"
+            spellcheck="false"
+            required
+            placeholder="Paste operator bearer token"
+          />
+        </label>
+        <div class="auth-actions">
+          <button id="btnAuthClear" type="button" class="btn btn-secondary">Clear</button>
+          <button id="btnAuthSubmit" type="submit" class="btn btn-primary">Sign In</button>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <main id="dashboardMain" class="container hidden">
+    <div id="dashboardBanner" class="auth-alert auth-alert-warn hidden" role="status" aria-live="polite">
+      <span id="dashboardBannerText"></span>
+      <button id="btnRetryConnection" type="button" class="btn btn-secondary btn-sm">Retry</button>
+    </div>
+
     <section class="controls-bar card">
       <div class="field-group">
         <label for="projectFilter">Project</label>
@@ -54,7 +96,7 @@
           <span id="taskCount" class="count-badge">0</span>
         </div>
         <div id="taskList" class="task-list">
-          <div class="empty-state">Loading tasks...</div>
+          <div class="empty-state">No tasks yet.</div>
         </div>
       </div>
 
