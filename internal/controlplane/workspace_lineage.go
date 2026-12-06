@@ -121,20 +121,20 @@ func topoDependencyChain(targetID string, byID map[string]domain.ChildTask) ([]s
 	return order, nil
 }
 
-// PrepareChildWorkspace constructs an isolated workspace pinned to originalBaseline + verified outputs of child's dependencies ONLY.
-func (m *CandidateManager) PrepareChildWorkspace(
+// EnsureDependencyBaseCommit resolves or constructs the deterministic dependency candidate base commit inside
+// the private per-parent candidate repository (never reading directly from userRepoPath after initial clone).
+func (m *CandidateManager) EnsureDependencyBaseCommit(
 	ctx context.Context,
 	userRepoPath string,
 	parentTaskID string,
 	child domain.ChildTask,
 	attemptNum int,
-	leaseToken int64,
 	byChildID map[string]domain.ChildTask,
 	artifactPathsByChildID map[string]string,
-) (wsID, wsPath, candBaseSHA string, depRefs []domain.DependencyArtifactRef, conflict *domain.ConflictReport, err error) {
-	candRepo, err := m.EnsureCandidateRepo(ctx, userRepoPath, parentTaskID, child.BaselineCommit)
+) (candRepo string, candBaseSHA string, depRefs []domain.DependencyArtifactRef, conflict *domain.ConflictReport, err error) {
+	candRepo, err = m.EnsureCandidateRepo(ctx, userRepoPath, parentTaskID, child.BaselineCommit)
 	if err != nil {
-		return "", "", "", nil, nil, err
+		return "", "", nil, nil, err
 	}
 
 	lk := m.parentMutex(parentIDKey(parentTaskID))
@@ -145,18 +145,14 @@ func (m *CandidateManager) PrepareChildWorkspace(
 	if len(child.Dependencies) > 0 {
 		chain, err := topoDependencyChain(child.ID, byChildID)
 		if err != nil {
-			return "", "", "", nil, nil, err
+			return "", "", nil, nil, err
 		}
 		h := sha256.New()
 		_, _ = h.Write([]byte(child.BaselineCommit))
 		for _, depID := range chain {
 			dep := byChildID[depID]
 			if dep.State != domain.ChildCompleted {
-				return "", "", "", nil, nil, fmt.Errorf("%w: dependency %s (%s) is %s, expected COMPLETED", store.ErrMissingDependency, dep.ID, dep.PlanTaskID, dep.State)
-			}
-			artPath := artifactPathsByChildID[depID]
-			if artPath == "" && dep.ArtifactID != "" {
-				artPath = dep.ArtifactID
+				return "", "", nil, nil, fmt.Errorf("%w: dependency %s (%s) is %s, expected COMPLETED", store.ErrMissingDependency, dep.ID, dep.PlanTaskID, dep.State)
 			}
 			_, _ = h.Write([]byte("|" + depID + ":" + dep.ArtifactHash + ":" + dep.DiffHash))
 			depRefs = append(depRefs, domain.DependencyArtifactRef{
@@ -176,7 +172,7 @@ func (m *CandidateManager) PrepareChildWorkspace(
 			_ = provider.NewHardenedGitCmd(ctx, candRepo, "worktree", "remove", "--force", asmPath).Run()
 			_ = os.RemoveAll(asmPath)
 			if out, addErr := provider.NewHardenedGitCmd(ctx, candRepo, "worktree", "add", "--detach", asmPath, child.BaselineCommit).CombinedOutput(); addErr != nil {
-				return "", "", "", nil, nil, fmt.Errorf("git worktree add dep asm failed: %v (%s)", addErr, strings.TrimSpace(string(out)))
+				return "", "", nil, nil, fmt.Errorf("git worktree add dep asm failed: %v (%s)", addErr, strings.TrimSpace(string(out)))
 			}
 			cleanupAsm := func() {
 				_ = provider.NewHardenedGitCmd(context.Background(), candRepo, "worktree", "remove", "--force", asmPath).Run()
@@ -193,14 +189,14 @@ func (m *CandidateManager) PrepareChildWorkspace(
 				if artPath == "" {
 					if dep.DiffHash != "" {
 						cleanupAsm()
-						return "", "", "", nil, nil, fmt.Errorf("%w: missing immutable artifact path for completed dependency %s", store.ErrInvalidArtifact, dep.PlanTaskID)
+						return "", "", nil, nil, fmt.Errorf("%w: missing immutable artifact path for completed dependency %s", store.ErrInvalidArtifact, dep.PlanTaskID)
 					}
 					continue
 				}
 				patchBytes, rErr := readAndVerifyRegularFile(artPath, dep.ArtifactHash)
 				if rErr != nil {
 					cleanupAsm()
-					return "", "", "", nil, nil, fmt.Errorf("%w: dependency %s artifact invalid: %v", store.ErrInvalidArtifact, dep.PlanTaskID, rErr)
+					return "", "", nil, nil, fmt.Errorf("%w: dependency %s artifact invalid: %v", store.ErrInvalidArtifact, dep.PlanTaskID, rErr)
 				}
 				if len(patchBytes) > 0 {
 					if out, apErr := provider.NewHardenedGitCmd(ctx, asmPath, "apply", "--index", "--whitespace=nowarn", artPath).CombinedOutput(); apErr != nil {
@@ -214,24 +210,218 @@ func (m *CandidateManager) PrepareChildWorkspace(
 							Details:           fmt.Sprintf("failed applying dependency %s patch while constructing base: %v (%s)", dep.PlanTaskID, apErr, strings.TrimSpace(string(out))),
 							DetectedAt:        time.Now().UTC(),
 						}
-						return "", "", "", nil, cr, fmt.Errorf("dependency candidate conflict on %s: %s", dep.PlanTaskID, cr.Details)
+						return "", "", nil, cr, fmt.Errorf("dependency candidate conflict on %s: %s", dep.PlanTaskID, cr.Details)
 					}
 					if out, cmErr := provider.NewHardenedGitCmd(ctx, asmPath, "commit", "-m", "p3 dep base: "+dep.PlanTaskID).CombinedOutput(); cmErr != nil {
 						cleanupAsm()
-						return "", "", "", nil, nil, fmt.Errorf("commit dependency base failed: %v (%s)", cmErr, strings.TrimSpace(string(out)))
+						return "", "", nil, nil, fmt.Errorf("commit dependency base failed: %v (%s)", cmErr, strings.TrimSpace(string(out)))
 					}
 				}
 			}
 			headOut, hErr := provider.NewHardenedGitCmd(ctx, asmPath, "rev-parse", "HEAD").CombinedOutput()
 			if hErr != nil {
 				cleanupAsm()
-				return "", "", "", nil, nil, fmt.Errorf("rev-parse dep base HEAD failed: %v", hErr)
+				return "", "", nil, nil, fmt.Errorf("rev-parse dep base HEAD failed: %v", hErr)
 			}
 			candBaseSHA = strings.TrimSpace(string(headOut))
 			_ = provider.NewHardenedGitCmd(ctx, candRepo, "update-ref", refName, candBaseSHA).Run()
 			cleanupAsm()
 		}
 	}
+	return candRepo, candBaseSHA, depRefs, nil, nil
+}
+
+// CreateSourceBundle creates a deterministic git bundle pinned strictly to baseSHA inside the private candidate repo.
+func (m *CandidateManager) CreateSourceBundle(ctx context.Context, candRepo, parentTaskID, baseSHA, bundlePath string, maxBytes int64) (string, int64, error) {
+	if strings.TrimSpace(baseSHA) == "" {
+		return "", 0, errors.New("baseSHA is required for source bundle")
+	}
+	if err := os.MkdirAll(filepath.Dir(bundlePath), 0o700); err != nil {
+		return "", 0, fmt.Errorf("mkdir bundle dir: %w", err)
+	}
+	lk := m.parentMutex(parentIDKey(parentTaskID))
+	lk.Lock()
+	defer lk.Unlock()
+
+	if revOut, err := provider.NewHardenedGitCmd(ctx, candRepo, "rev-parse", "--verify", baseSHA).CombinedOutput(); err != nil {
+		return "", 0, fmt.Errorf("verify bundle commit %s: %v (%s)", baseSHA, err, strings.TrimSpace(string(revOut)))
+	}
+	sumRef := sha256.Sum256([]byte(baseSHA + ":" + filepath.Base(bundlePath)))
+	tempRef := "refs/haise/bundle/" + hex.EncodeToString(sumRef[:8])
+	if out, err := provider.NewHardenedGitCmd(ctx, candRepo, "update-ref", tempRef, baseSHA).CombinedOutput(); err != nil {
+		return "", 0, fmt.Errorf("create temp bundle ref: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	defer func() {
+		_ = provider.NewHardenedGitCmd(context.Background(), candRepo, "update-ref", "-d", tempRef).Run()
+	}()
+
+	_ = os.Remove(bundlePath)
+	if out, err := provider.NewHardenedGitCmd(ctx, candRepo, "bundle", "create", bundlePath, tempRef).CombinedOutput(); err != nil {
+		return "", 0, fmt.Errorf("git bundle create failed: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	_ = os.Chmod(bundlePath, 0o600)
+	info, err := os.Stat(bundlePath)
+	if err != nil {
+		return "", 0, err
+	}
+	if maxBytes > 0 && info.Size() > maxBytes {
+		_ = os.Remove(bundlePath)
+		return "", 0, fmt.Errorf("source bundle exceeds max_source_bytes (%d > %d)", info.Size(), maxBytes)
+	}
+	data, err := os.ReadFile(bundlePath)
+	if err != nil {
+		return "", 0, err
+	}
+	h := sha256.Sum256(data)
+	return hex.EncodeToString(h[:]), info.Size(), nil
+}
+
+// ValidatePatchBytesForChild verifies that a candidate patch touches only authorized paths, forbids .git/traversal/symlinks,
+// honors ReadOnly execution constraints, and passes MAST test-tampering inspection.
+func ValidatePatchBytesForChild(child domain.ChildTask, patchBytes []byte) (changedFiles []string, deletedFiles []string, diffHash string, failCode mast.FailureCode, err error) {
+	lines := strings.Split(string(patchBytes), "\n")
+	deletedSet := make(map[string]bool)
+	changedSet := make(map[string]bool)
+
+	checkUnsafePath := func(raw string) error {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || trimmed == "/dev/null" {
+			return nil
+		}
+		if strings.HasPrefix(trimmed, "/") || strings.ContainsRune(trimmed, '\\') || strings.ContainsRune(trimmed, '\x00') {
+			return fmt.Errorf("%w: unsafe patch path %q", execsec.ErrPathTraversal, raw)
+		}
+		clean := path.Clean(trimmed)
+		if clean == ".." || strings.HasPrefix(clean, "../") || strings.Contains(trimmed, "/../") {
+			return fmt.Errorf("%w: traversal segment in patch path %q", execsec.ErrPathTraversal, raw)
+		}
+		for _, seg := range strings.Split(filepath.ToSlash(clean), "/") {
+			if seg == ".git" || seg == ".." {
+				return fmt.Errorf("%w: forbidden segment %q in patch path %q", ErrUnauthorizedArtifactExtraction, seg, raw)
+			}
+		}
+		return nil
+	}
+
+	var curFile string
+	for _, line := range lines {
+		switch {
+		case strings.HasPrefix(line, "diff --git "):
+			parts := strings.Fields(line)
+			if len(parts) >= 4 {
+				a := strings.TrimPrefix(parts[2], "a/")
+				b := strings.TrimPrefix(parts[3], "b/")
+				if e := checkUnsafePath(a); e != nil {
+					return nil, nil, "", mast.CodeUnauthorizedScopeChange, e
+				}
+				if e := checkUnsafePath(b); e != nil {
+					return nil, nil, "", mast.CodeUnauthorizedScopeChange, e
+				}
+				cb := filepath.ToSlash(path.Clean(b))
+				if cb != "" && cb != "." {
+					changedSet[cb] = true
+					curFile = cb
+				}
+			}
+		case strings.HasPrefix(line, "new file mode 120000") || strings.HasPrefix(line, "new mode 120000"):
+			return nil, nil, "", mast.CodeUnauthorizedScopeChange, fmt.Errorf("%w: symlink creation forbidden in patch (%s)", ErrUnauthorizedArtifactExtraction, curFile)
+		case strings.HasPrefix(line, "deleted file mode "):
+			if curFile != "" {
+				deletedSet[curFile] = true
+			}
+		case strings.HasPrefix(line, "GIT binary patch"):
+			return nil, nil, "", mast.CodeUnauthorizedScopeChange, fmt.Errorf("%w: binary git patch forbidden in P4 artifacts", ErrUnauthorizedArtifactExtraction)
+		case strings.HasPrefix(line, "--- "):
+			p := strings.TrimSpace(strings.TrimPrefix(line, "--- "))
+			if p != "/dev/null" {
+				p = strings.TrimPrefix(p, "a/")
+				if e := checkUnsafePath(p); e != nil {
+					return nil, nil, "", mast.CodeUnauthorizedScopeChange, e
+				}
+				cp := filepath.ToSlash(path.Clean(p))
+				if cp != "" && cp != "." {
+					changedSet[cp] = true
+				}
+			}
+		case strings.HasPrefix(line, "+++ "):
+			p := strings.TrimSpace(strings.TrimPrefix(line, "+++ "))
+			if p != "/dev/null" {
+				p = strings.TrimPrefix(p, "b/")
+				if e := checkUnsafePath(p); e != nil {
+					return nil, nil, "", mast.CodeUnauthorizedScopeChange, e
+				}
+				cp := filepath.ToSlash(path.Clean(p))
+				if cp != "" && cp != "." {
+					changedSet[cp] = true
+				}
+			}
+		case strings.HasPrefix(line, "rename from ") || strings.HasPrefix(line, "copy from ") || strings.HasPrefix(line, "rename to ") || strings.HasPrefix(line, "copy to "):
+			var p string
+			for _, pfx := range []string{"rename from ", "copy from ", "rename to ", "copy to "} {
+				if strings.HasPrefix(line, pfx) {
+					p = strings.TrimSpace(strings.TrimPrefix(line, pfx))
+					break
+				}
+			}
+			if e := checkUnsafePath(p); e != nil {
+				return nil, nil, "", mast.CodeUnauthorizedScopeChange, e
+			}
+			cp := filepath.ToSlash(path.Clean(p))
+			if cp != "" && cp != "." {
+				changedSet[cp] = true
+				if strings.HasPrefix(line, "rename from ") {
+					deletedSet[cp] = true
+				}
+			}
+		}
+	}
+
+	for f := range changedSet {
+		changedFiles = append(changedFiles, f)
+	}
+	sort.Strings(changedFiles)
+	for d := range deletedSet {
+		deletedFiles = append(deletedFiles, d)
+	}
+	sort.Strings(deletedFiles)
+
+	if child.ExecutionPermissions.ReadOnly && (len(changedFiles) > 0 || len(strings.TrimSpace(string(patchBytes))) > 0) {
+		return nil, nil, "", mast.CodeUnauthorizedScopeChange, fmt.Errorf("%w: read-only child %s produced file changes %v", store.ErrUnauthorizedScope, child.PlanTaskID, changedFiles)
+	}
+	for _, f := range changedFiles {
+		if !isPathAuthorized(f, child.AuthorizedScope) {
+			return nil, nil, "", mast.CodeUnauthorizedScopeChange, fmt.Errorf("%w: file %q outside authorized scope %v", store.ErrUnauthorizedScope, f, child.AuthorizedScope)
+		}
+	}
+
+	allowTestWrites := child.AssignedWorkerRole == domain.WorkerRoleTestEngineering || hasTestScope(child.AuthorizedScope)
+	if tamper := mast.DetectTestTampering(string(patchBytes), deletedFiles, allowTestWrites); tamper.Halted {
+		return nil, nil, "", tamper.Code, errors.New(tamper.Message)
+	}
+
+	diffSum := sha256.Sum256(patchBytes)
+	return changedFiles, deletedFiles, hex.EncodeToString(diffSum[:]), mast.CodeNone, nil
+}
+
+// PrepareChildWorkspace constructs an isolated workspace pinned to originalBaseline + verified outputs of child's dependencies ONLY.
+func (m *CandidateManager) PrepareChildWorkspace(
+	ctx context.Context,
+	userRepoPath string,
+	parentTaskID string,
+	child domain.ChildTask,
+	attemptNum int,
+	leaseToken int64,
+	byChildID map[string]domain.ChildTask,
+	artifactPathsByChildID map[string]string,
+) (wsID, wsPath, candBaseSHA string, depRefs []domain.DependencyArtifactRef, conflict *domain.ConflictReport, err error) {
+	candRepo, candBaseSHA, depRefs, conflict, err := m.EnsureDependencyBaseCommit(ctx, userRepoPath, parentTaskID, child, attemptNum, byChildID, artifactPathsByChildID)
+	if err != nil {
+		return "", "", "", nil, conflict, err
+	}
+
+	lk := m.parentMutex(parentIDKey(parentTaskID))
+	lk.Lock()
+	defer lk.Unlock()
 
 	wsRootParent := filepath.Join(m.dataDir, "workspaces", parentTaskID)
 	if err := os.MkdirAll(wsRootParent, 0o700); err != nil {

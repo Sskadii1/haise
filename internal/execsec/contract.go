@@ -19,6 +19,8 @@ var (
 	ErrPathTraversal = errors.New("EXEC_PATH_TRAVERSAL")
 	// ErrLegacyUnsupported indicates a raw shell command string could not be mapped to a safe structured operation.
 	ErrLegacyUnsupported = errors.New("EXEC_LEGACY_COMMAND_REJECTED")
+	// ErrAggregateLimitsRequired indicates a workload requires aggregate memory/PID isolation not available on the target backend.
+	ErrAggregateLimitsRequired = errors.New("AGGREGATE_LIMITS_REQUIRED")
 )
 
 // TrustClass classifies the caller origin and determines permitted backends and network policies.
@@ -69,66 +71,74 @@ type FixtureExecFn func(ctx context.Context, resolved *ResolvedExecution) (*Exec
 
 // ExecutionRequest is the versioned structured execution contract accepted by the policy engine and sandboxes.
 type ExecutionRequest struct {
-	Version            string            `json:"version"`
-	OperationID        OperationID       `json:"operation_id"`
-	Args               []string          `json:"args,omitempty"`
-	WorkDir            string            `json:"work_dir"`
-	WorkspaceRoot      string            `json:"workspace_root"`
-	TrustClass         TrustClass        `json:"trust_class"`
-	NetworkPolicy      NetworkPolicy     `json:"network_policy"`
-	PreferredBackend   BackendKind       `json:"preferred_backend,omitempty"`
-	ReadOnlyWorkspace  bool              `json:"read_only_workspace"`
-	Timeout            time.Duration     `json:"timeout"`
-	MaxOutputBytes     int               `json:"max_output_bytes,omitempty"`
-	MemoryLimitBytes   int64             `json:"memory_limit_bytes,omitempty"`
-	CPUQuotaSeconds    int64             `json:"cpu_quota_seconds,omitempty"`
-	FileSizeLimitBytes int64             `json:"file_size_limit_bytes,omitempty"`
-	MaxOpenFiles       int64             `json:"max_open_files,omitempty"`
-	EnvOverrides       map[string]string `json:"env_overrides,omitempty"`
-	AllowNonZero       bool              `json:"allow_non_zero,omitempty"`
-	FixtureHandler     FixtureExecFn     `json:"-"`
+	Version                string            `json:"version"`
+	OperationID            OperationID       `json:"operation_id"`
+	Args                   []string          `json:"args,omitempty"`
+	WorkDir                string            `json:"work_dir"`
+	WorkspaceRoot          string            `json:"workspace_root"`
+	TrustClass             TrustClass        `json:"trust_class"`
+	NetworkPolicy          NetworkPolicy     `json:"network_policy"`
+	PreferredBackend       BackendKind       `json:"preferred_backend,omitempty"`
+	ReadOnlyWorkspace      bool              `json:"read_only_workspace"`
+	RequireAggregateLimits bool              `json:"require_aggregate_limits,omitempty"`
+	Timeout                time.Duration     `json:"timeout"`
+	MaxOutputBytes         int               `json:"max_output_bytes,omitempty"`
+	MemoryLimitBytes       int64             `json:"memory_limit_bytes,omitempty"`
+	CPUQuotaSeconds        int64             `json:"cpu_quota_seconds,omitempty"`
+	FileSizeLimitBytes     int64             `json:"file_size_limit_bytes,omitempty"`
+	MaxOpenFiles           int64             `json:"max_open_files,omitempty"`
+	PIDsLimit              int64             `json:"pids_limit,omitempty"`
+	EnvOverrides           map[string]string `json:"env_overrides,omitempty"`
+	AllowNonZero           bool              `json:"allow_non_zero,omitempty"`
+	FixtureHandler         FixtureExecFn     `json:"-"`
 }
 
 // ResolvedExecution is the validated, canonicalized, non-shell invocation ready for an isolation backend.
 type ResolvedExecution struct {
-	Version            string        `json:"version"`
-	OperationID        OperationID   `json:"operation_id"`
-	DisplayCommand     string        `json:"display_command"`
-	Executable         string        `json:"executable"`
-	Argv               []string      `json:"argv"`
-	WorkDir            string        `json:"work_dir"`
-	WorkspaceRoot      string        `json:"workspace_root"`
-	WorkSubdir         string        `json:"work_subdir"`
-	TrustClass         TrustClass    `json:"trust_class"`
-	NetworkPolicy      NetworkPolicy `json:"network_policy"`
-	ReadOnlyWorkspace  bool          `json:"read_only_workspace"`
-	Timeout            time.Duration `json:"timeout"`
-	MaxOutputBytes     int           `json:"max_output_bytes"`
-	MemoryLimitBytes   int64         `json:"memory_limit_bytes"`
-	CPUQuotaSeconds    int64         `json:"cpu_quota_seconds"`
-	FileSizeLimitBytes int64         `json:"file_size_limit_bytes"`
-	MaxOpenFiles       int64         `json:"max_open_files"`
-	AllowNonZero       bool          `json:"allow_non_zero,omitempty"`
-	Env                []string      `json:"-"`
-	SpecSHA256         string        `json:"spec_sha256"`
-	FixtureHandler     FixtureExecFn `json:"-"`
+	Version                string        `json:"version"`
+	OperationID            OperationID   `json:"operation_id"`
+	DisplayCommand         string        `json:"display_command"`
+	Executable             string        `json:"executable"`
+	Argv                   []string      `json:"argv"`
+	WorkDir                string        `json:"work_dir"`
+	WorkspaceRoot          string        `json:"workspace_root"`
+	WorkSubdir             string        `json:"work_subdir"`
+	TrustClass             TrustClass    `json:"trust_class"`
+	NetworkPolicy          NetworkPolicy `json:"network_policy"`
+	ReadOnlyWorkspace      bool          `json:"read_only_workspace"`
+	RequireAggregateLimits bool          `json:"require_aggregate_limits,omitempty"`
+	Timeout                time.Duration `json:"timeout"`
+	MaxOutputBytes         int           `json:"max_output_bytes"`
+	MemoryLimitBytes       int64         `json:"memory_limit_bytes"`
+	CPUQuotaSeconds        int64         `json:"cpu_quota_seconds"`
+	FileSizeLimitBytes     int64         `json:"file_size_limit_bytes"`
+	MaxOpenFiles           int64         `json:"max_open_files"`
+	PIDsLimit              int64         `json:"pids_limit,omitempty"`
+	AllowNonZero           bool          `json:"allow_non_zero,omitempty"`
+	Env                    []string      `json:"-"`
+	SpecSHA256             string        `json:"spec_sha256"`
+	FixtureHandler         FixtureExecFn `json:"-"`
 }
 
 // ExecutionResult captures bounded, sandbox-attributed execution outcomes.
 type ExecutionResult struct {
-	OperationID     OperationID   `json:"operation_id"`
-	DisplayCommand  string        `json:"display_command"`
-	Backend         BackendKind   `json:"backend"`
-	SpecSHA256      string        `json:"spec_sha256"`
-	ExitCode        int           `json:"exit_code"`
-	Stdout          string        `json:"stdout"`
-	Stderr          string        `json:"stderr"`
-	StdoutTruncated bool          `json:"stdout_truncated"`
-	StderrTruncated bool          `json:"stderr_truncated"`
-	Duration        time.Duration `json:"duration"`
-	TimedOut        bool          `json:"timed_out"`
-	Blocked         bool          `json:"blocked"`
-	DenialReason    string        `json:"denial_reason,omitempty"`
+	OperationID             OperationID   `json:"operation_id"`
+	DisplayCommand          string        `json:"display_command"`
+	Backend                 BackendKind   `json:"backend"`
+	SpecSHA256              string        `json:"spec_sha256"`
+	ExitCode                int           `json:"exit_code"`
+	Stdout                  string        `json:"stdout"`
+	Stderr                  string        `json:"stderr"`
+	StdoutTruncated         bool          `json:"stdout_truncated"`
+	StderrTruncated         bool          `json:"stderr_truncated"`
+	Duration                time.Duration `json:"duration"`
+	TimedOut                bool          `json:"timed_out"`
+	Blocked                 bool          `json:"blocked"`
+	DenialReason            string        `json:"denial_reason,omitempty"`
+	AggregateLimitsEnforced bool          `json:"aggregate_limits_enforced"`
+	CgroupPeakMemoryBytes   uint64        `json:"cgroup_peak_memory_bytes,omitempty"`
+	CgroupCPUUsageUS        int64         `json:"cgroup_cpu_usage_us,omitempty"`
+	CgroupPeakPIDs          int64         `json:"cgroup_peak_pids,omitempty"`
 }
 
 // BackendStatus reports live readiness and isolation posture for a sandbox backend.

@@ -242,13 +242,25 @@ func (l *LinuxNamespaceBackend) Probe(ctx context.Context) BackendStatus {
 		}
 	}
 
+	enforcer := NewCgroupV2DelegatedEnforcer("")
+	if cgOK, cgNote := enforcer.Available(ctx); cgOK {
+		return BackendStatus{
+			Kind:                    BackendLinuxNS,
+			Available:               true,
+			Readiness:               "READY",
+			IsolationDetail:         "unshare(user,mount,uts,ipc,net,pid) + pivot_root + ro rootfs + non-root uid=65534 + no-new-privs + prlimit + delegated cgroup v2",
+			AggregateLimitsEnforced: true,
+			LimitScopeNote:          "delegated cgroup v2 tree limits (memory.max, cpu.max, pids.max, cgroup.kill) + per-process prlimit (" + cgNote + ")",
+		}
+	}
+
 	return BackendStatus{
 		Kind:                    BackendLinuxNS,
 		Available:               true,
 		Readiness:               "READY",
 		IsolationDetail:         "unshare(user,mount,uts,ipc,net,pid) + pivot_root + ro rootfs + non-root uid=65534 + no-new-privs + prlimit",
 		AggregateLimitsEnforced: false,
-		LimitScopeNote:          "per-process prlimit (RLIMIT_DATA/CPU/FSIZE/NOFILE); aggregate tree memory/PID caps require cgroup v2 delegation or Docker",
+		LimitScopeNote:          "per-process prlimit (RLIMIT_DATA/CPU/FSIZE/NOFILE); aggregate tree memory/PID caps require cgroup v2 delegation (Delegate=yes) or Docker",
 	}
 }
 
@@ -275,8 +287,47 @@ func (l *LinuxNamespaceBackend) Execute(ctx context.Context, resolved *ResolvedE
 }
 
 func (l *LinuxNamespaceBackend) executeInternal(ctx context.Context, resolved *ResolvedExecution) (*ExecutionResult, error) {
+	enforcer := NewCgroupV2DelegatedEnforcer("")
+	cgAvailable, cgReason := enforcer.Available(ctx)
+	if resolved.RequireAggregateLimits && !cgAvailable {
+		reason := fmt.Sprintf("linux-ns aggregate resource limits required but cgroup v2 delegation unavailable: %s", cgReason)
+		return &ExecutionResult{
+			OperationID:             resolved.OperationID,
+			DisplayCommand:          resolved.DisplayCommand,
+			Backend:                 BackendLinuxNS,
+			SpecSHA256:              resolved.SpecSHA256,
+			ExitCode:                -1,
+			Blocked:                 true,
+			DenialReason:            reason,
+			AggregateLimitsEnforced: false,
+		}, fmt.Errorf("%w: %s", ErrAggregateLimitsRequired, reason)
+	}
+
+	var cgHandle *CgroupJobHandle
+	if cgAvailable {
+		var cgErr error
+		cgHandle, cgErr = enforcer.CreateJobCgroup(ctx, string(resolved.OperationID), resolved.MemoryLimitBytes, resolved.CPUQuotaSeconds, resolved.PIDsLimit)
+		if cgErr != nil {
+			if resolved.RequireAggregateLimits {
+				return &ExecutionResult{
+					OperationID:    resolved.OperationID,
+					DisplayCommand: resolved.DisplayCommand,
+					Backend:        BackendLinuxNS,
+					SpecSHA256:     resolved.SpecSHA256,
+					ExitCode:       -1,
+					Blocked:        true,
+					DenialReason:   cgErr.Error(),
+				}, cgErr
+			}
+			cgHandle = nil
+		}
+	}
+
 	sbxRoot, err := os.MkdirTemp("", "haise-sbx-root-*")
 	if err != nil {
+		if cgHandle != nil {
+			cgHandle.KillAndCleanup()
+		}
 		return &ExecutionResult{
 			OperationID:    resolved.OperationID,
 			DisplayCommand: resolved.DisplayCommand,
@@ -323,7 +374,7 @@ func (l *LinuxNamespaceBackend) executeInternal(ctx context.Context, resolved *R
 	cmd := exec.Command(l.unshareBin, args...)
 	cmd.Env = resolved.Env
 
-	res, err := runBoundedProcess(ctx, cmd, resolved, BackendLinuxNS)
+	res, err := runBoundedProcessWithCgroup(ctx, cmd, resolved, BackendLinuxNS, cgHandle)
 	if err != nil && !errors.Is(err, ErrExecTimeout) && res != nil && res.ExitCode == 125 {
 		res.Blocked = true
 		res.DenialReason = strings.TrimSpace(res.Stderr)

@@ -15,35 +15,36 @@
 ## 2. System Topology & Data Flow
 
 ```
-  Mobile Browser / ThinkBook Client (Node A)
-                 │
-       HTTPS / Tailscale (Bearer Auth)
-                 ▼
-  ┌─────────────────────────────────────────┐
-  │         HAISE Control Plane (Go)        │
-  │  ┌──────────────┐    ┌───────────────┐  │
-  │  │ Embedded UI  │    │ HTTP + SSE    │  │
-  │  │ (internal/ui)│    │ (internal/api)│  │
-  │  └──────┬───────┘    └──────┬────────┘  │
-  │         └─────────┬─────────┘           │
-  │                   ▼                     │
-  │   controlplane.Engine (P3 Bounded Pool)  │
-  │   ├── governor/pool (Workers 1-4, cg2)   │
-  │   ├── lineage+integrator (3-way+rollback) │
-  │   ├── debate  (Peer Sublead A/B & DAG)   │
-  │   ├── execsec (haise.exec.v1 + Sandbox)  │
-  │   ├── policy  (Bind, Auth, Scopes, Gate) │
-  │   ├── mast    (FM-1.1,1.3,1.4,3.1-3.6)   │
-  │   ├── redact  (Literals & Token Regexes) │
-  │   └── store.SQLiteStore (WAL + v4 Fence) │
-  └─────────┬───────────────────┬────────────┘
-            │                   │
-            ▼                   ▼
-  IntelligenceProvider    ComputeProvider + execsec
-  - mock (symlink-safe)   - local-compute (cand clone+worktree)
-  - cli-codex (direct argv) - docker (fail-closed OCI; SANDBOX_BLOCKER if unset)
-  - cli-antigravity         - linux-ns (unshare+pivot_root+ro+netns+uid65534)
-  - cli-copilot             - [P4] remote-node / [P5] colab-cli
+  Mobile Browser / ThinkBook Client (Node A)          Remote Node Runner(s) (Node C, haise node run)
+                 │                                                  │
+       HTTPS/TLS1.3 (Bearer Auth)                       Outbound TLS 1.3 / optional mTLS (haise.node.v1)
+                 ▼                                                  ▼
+  ┌──────────────────────────────────────────────────────────────────────────────────────┐
+  │                         HAISE Control Plane (Go, haise serve)                        │
+  │  ┌──────────────┐    ┌────────────────────────────────────────────────────────────┐  │
+  │  │ Embedded UI  │    │ HTTP/SSE + Node Wire API (/api/v1/cluster, /node/v1/*)     │  │
+  │  │ (internal/ui)│    │ (internal/api/{server,node_handlers}.go + transport/tls)   │  │
+  │  └──────┬───────┘    └─────────────────────────────┬──────────────────────────────┘  │
+  │         └─────────────────────────┬────────────────┘                                 │
+  │                                   ▼                                                  │
+  │   controlplane.Engine (P3/P4 Bounded Pool & Remote ClusterScheduler)                 │
+  │   ├── cluster_scheduler (policy ceilings, pinning, bundle/chunked upload, sweep)     │
+  │   ├── governor/pool (Workers 1-4 global cap, host/cgroup v2 telemetry)               │
+  │   ├── lineage+integrator (private candidate clone, patch checks, 3-way+rollback)     │
+  │   ├── debate  (Peer Sublead A/B & DAG)                                               │
+  │   ├── execsec (haise.exec.v1 + Sandbox + CgroupV2DelegatedEnforcer fail-closed)      │
+  │   ├── policy  (Bind, Auth, Scopes, Gate) & mast (FM-1.1,1.3,1.4,3.1-3.6)             │
+  │   ├── redact  (Literals, Bearer, sk-, gh*, AIza, enr_, nd_)                          │
+  │   └── store.SQLiteStore (WAL + Schema v5 + monotonic node_assignments fencing)       │
+  └─────────┬───────────────────────────────────┬────────────────────────────────────────┘
+            │                                   │
+            ▼                                   ▼
+  IntelligenceProvider                  ComputeProvider + execsec + nodeproto
+  - mock (symlink-safe)                 - local-compute (cand clone+worktree, repoLocks)
+  - cli-codex / cli-antigravity         - docker (fail-closed OCI; SANDBOX_BLOCKER if unset)
+  - cli-copilot                         - linux-ns (unshare+pivot_root+ro+netns+uid65534)
+                                        - remote-runner (TLS 1.3 pull, sandbox verify, patch)
+                                        - [P5] colab-cli
 ```
 
 ---

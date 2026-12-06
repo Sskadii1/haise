@@ -1,9 +1,47 @@
 # HAISE V9 Project Memory & Milestone Log
 
 ## Current Status Summary
-- **Active Branch:** `feat/haise-p3-elastic-workers` (Checkpoint 3 `c2b2f996d03f4d20f1be90334263d8f429130c9d`, Checkpoint 4 Docs `8ac38a101e24acbddd2bdc88cc0b8ff4283c7181`, stacked on `feat/haise-p25-execution-hardening` @ `3a9c2d72b1562326be8cca70c46bfc1f09295d71`; Draft PRs #1–#3 + Stacked Draft PR #4 [`https://github.com/Sskadii1/haise/pull/4`] open and unmerged; `main` untouched at `c7e84a2270080e8663cc4269876d90dc160f27ab`)
-- **Completed Phases:** **P0** (Upstream & Environment Audit), **P1** (Minimal Working Runtime MVP + Hardening), **P2** (`P2_RECOVERED_REMOTE_VERIFIED` / `P2_CONDITIONAL_PASS`), **P2.5** (`P25_CONDITIONAL_PASS`), **P3** (**`P3_CONDITIONAL_PASS`**: `P3_MOCK_VALIDATED` + `P3_SANDBOX_VALIDATED` [`linux-ns`]; `docker` `SANDBOX_BLOCKER`; live external CLIs `P3_BLOCKED` / `CONFIG_BLOCKER` on `devbox`)
-- **Next Recommended Phase:** **P4** (Distributed Execution over Tailscale) + Live-CLI / Docker Container Validation on Node B / Node C
+- **Active Branch:** `feat/haise-p4-distributed-cluster` (stacked on `feat/haise-p3-elastic-workers` @ `e051c9c403771f9a585d51464c0b701c9ad03afc`; Draft PRs #1–#4 + Stacked Draft PR #5 [`https://github.com/Sskadii1/haise/pull/5`] open and unmerged; `main` untouched at `c7e84a2270080e8663cc4269876d90dc160f27ab`)
+- **Completed Phases:** **P0** (Upstream & Environment Audit), **P1** (MVP + Hardening), **P2** (`P2_CONDITIONAL_PASS`), **P2.5** (`P25_CONDITIONAL_PASS`), **P3** (`P3_CONDITIONAL_PASS`), **P4A** (**`P4A_CONDITIONAL_PASS`**: `P4A_PROTOCOL_VALIDATED` + `P4A_MULTI_PROCESS_VALIDATED` on `devbox` loopback TLS 1.3; `aggregate_limits_enforced=false` on undelegated `devbox`; `docker` `SANDBOX_BLOCKER`; external CLIs `CONFIG_BLOCKER`), **P4B Prep** (`P4B_DEPLOYMENT_PACKAGE_CONDITIONAL` — operator scripts, docs & reproducible build ready; binary draft release upload to `uploads.github.com` returned HTTP `401`)
+- **Pending Validation:** **`P4B_PHYSICAL_VALIDATION_PENDING`** (physical multi-machine ThinkBook/Legion 5/Desktop over Tailscale) + **`P4C_LIVE_PROVIDER_VALIDATION_PENDING`** (live `codex`/`agy`/`copilot` CLIs), followed by **P5** (Colab CLI)
+
+---
+
+## Milestone Record — Phase P4B Physical Deployment Preparation (`2026-12-06`)
+
+- **Deliverables Added (zero Go runtime code changes):**
+  - Read-only discovery: `scripts/p4b_discover_node.sh` (Linux/WSL2) and `scripts/p4b_discover_node.ps1` (Windows PowerShell, no PowerShell interpreter on `devbox`).
+  - Verification & acceptance harnesses: hardened `scripts/p4b_smoke_check.sh` (`--data-dir`/`--token-file` `0600` temp curl config, TLS 1.3 `401`, `/api/v1/health`, `/api/v1/pool`, `/api/v1/cluster`) and `scripts/p4b_physical_acceptance.sh` (`--mode core|full`, DAG `t1->t2`, clean CP repo pre-approval, bound approval mismatch/exact match, drain/queue/resume, interactive CP restart & worker kill failover).
+  - Operator runbook & updated deployment docs: `docs/P4B_OPERATOR_QUICKSTART.md` (Sections A–E, 11 troubleshooting cases), `docs/P4B_PHYSICAL_DEPLOYMENT.md`, `docs/DEPLOYMENT.md`, `README.md`.
+- **Compilation & Reproducible Artifact Audit (`0e51c1a7c7f3de1fb74f6052f80bd4a97bcef7bc`, `go1.26.0`):**
+  - `linux/amd64` (`CGO_ENABLED=0 -trimpath -buildvcs=false -ldflags="-s -w -buildid="`) reproducible binary SHA-256: `0a0faa30155e906dbf05731144db8d2f36f0ef7f336c948987a5a667a560fd3a` (`13,664,382` bytes).
+  - `linux/arm64`: compiles cleanly. `windows/amd64` and `darwin/arm64`: fail compile on Linux-only `internal/execsec` (`syscall.Kill`, `Setpgid`, `NewLinuxNamespaceBackend`) — Windows hosts must use WSL2 Linux or `client_only` browser.
+  - Draft GitHub prerelease binary upload (`v0.4.0-p4a-rc1`) returned `HTTP 401: Bad credentials` on `uploads.github.com`; failed empty draft deleted, zero tags created, source-build-only workflow documented.
+- **Validation on `devbox` Loopback Only:** `p4b_discover_node.sh` (`bash -n`, text, `--json | jq .`), `p4b_smoke_check.sh` (with RC binary), and `p4b_physical_acceptance.sh --mode core` passed on ephemeral loopback TLS 1.3 CP (`--local-workers 0 --workers 1`) + 1 mock runner. Real cross-host hardware runs remain **`P4B_PHYSICAL_VALIDATION_PENDING`**.
+
+---
+
+## Milestone Record — Phase P4A Distributed Personal Compute Cluster (`2026-12-05`)
+
+### 1. What Was Implemented
+- **Node Wire Protocol, TLS 1.3/mTLS & Auth Separation (`internal/nodeproto`, `internal/transport`, `internal/api/node_handlers.go`, `internal/redact`):** Versioned `haise.node.v1` endpoints (`/api/v1/node/v1/{register,heartbeat,poll,assignments/...}`), `MinVersion: tls.VersionTLS13` (`InsecureSkipVerify: false`), optional `--tls-client-ca` mTLS, `haise pki generate`, `1 MiB` JSON `MaxBytesReader`, strict single-use `enr_...` enrollment + `nd_...` node token isolation from operator routes, secret redaction (`enr_`/`nd_`), safe `tar.gz` extraction (`ExtractSafeTarGz`), and `ValidatePatchBytesForChild`.
+- **Schema v5 & Fenced Remote Leases (`internal/store/{migrations,sqlite,sqlite_p4,sqlite_p3}.go`):** Extended `nodes` columns, `child_tasks.target_node_id`, `node_enrollment_tokens`, `node_assignments`, `p4_metrics`; constant-time node token verification; single-use enrollment consumption; monotonic `lease_token` fencing across assignment acquisition, transfer updates, renewal, expiry/failover sweeping, and duplicate/stale result rejection; `recoverP4InFlight` preserving unexpired remote leases across CP restarts; consistent `parentAttempt <= 0` handling in `ListReadyChildTasks`/`PromoteReadyChildTasks`.
+- **Distributed Placement, Candidate Lineage & Fail-Closed Cgroups (`internal/controlplane/{cluster_scheduler,workspace_lineage,engine,engine_p3}.go`, `internal/execsec/cgroup_v2.go`, `internal/provider/local_compute.go`):** Pull scheduler enforcing operator `NodeOperatorPolicy` ceilings over untrusted self-reports, global cap `<= 4`, target node pinning, `AllowNetwork=true` denial, fail-closed `CgroupV2DelegatedEnforcer` (`ErrAggregateLimitsRequired` when undelegated), private candidate `git bundle` streaming + SHA-256 verification, chunked resumable uploads, per-repo `repoLocks` eliminating `.git/worktrees` locking races, and UI/CLI Cluster controls (`0.4.0-p4a`, `haise node *`).
+
+### 2. Observed P4A Verification (`2026-12-05` on `devbox`)
+- **`go vet ./... && go test -v -race -timeout 480s -count=1 ./...`:** **PASS** (`0` warnings, **`160` runnable top-level tests passed** + **`18` subtests** across **13 testable packages**, **`2` skipped** [`TestP3ControlledBenchmarkSuite`, `TestP4ControlledBenchmarkSuite` gated by `HAISE_RUN_BENCHMARKS=1`], `0` failures, `0` races; includes **`38/38` P4 tests `TestP4_01`..`TestP4_38`**, of which `TestP4_35`..`TestP4_38` exercise real multi-process HTTPS daemons & `haise node run`).
+- **Sequential E2E Scripts:**
+  - `verify_p1_e2e.sh`: **PASS** (Idle `18,368 KiB`, Active `21,912 KiB`)
+  - `verify_p2_e2e.sh`: **PASS** (Idle `18,232 KiB`, Active `22,156 KiB`)
+  - `verify_p25_security.sh`: **PASS** (Idle `18,392 KiB`, Active `21,156 KiB`, `PeakTreeRSS=21,860 KiB`)
+  - `verify_p3_e2e.sh`: **PASS** (Idle `18,340 KiB`, Active Peak `22,552 KiB`, `PeakTreeRSS=43,300 KiB`)
+  - `verify_p4a_e2e.sh`: **PASS** (HTTPS `--local-workers 0 --workers 4`, Idle CP `19,508 KiB`, Idle `runner-a=10,700 KiB` / `runner-b=10,712 KiB`, Active CP `23,608 KiB` / `runner-a=17,332 KiB` / `runner-b=17,424 KiB`; Diamond DAG clean repo + bound approval, CP restart recovery, `SIGKILL` failover + stale HTTP `400` reject, drain fallback/resume + SSE replay; metrics: `assignments_created=8, assignments_expired=1, assignments_reassigned=1, source_bytes=5226, artifact_bytes=2300`)
+- **Controlled P4 Loopback Benchmarks (`HAISE_RUN_BENCHMARKS=1`, `TestP4ControlledBenchmarkSuite`, `241.352s`):**
+  - `LocalOnly_2Workers`: Workload A median `2,909 ms`, Workload B median `7,318 ms`, CP RSS `18,416 -> 23,932 KiB`
+  - `Remote_1Runner_2Slots`: Workload A median `5,322 ms`, Workload B median `13,097 ms`, CP RSS `18,160 -> 24,724 KiB`, Runner RSS `9,364 -> 17,984 KiB`
+  - `Remote_2Runners_4Slots` (2-vCPU loopback contention): Workload A median `5,527 ms`, Workload B median `21,636 ms`, Runners RSS sum `12,456 -> 35,436 KiB`
+  - `Failover_SIGKILL_RecoveryLatency`: `11,021 ms` end-to-end (`store_recovery_duration_ms = 10.29 ms`)
+- **Explicit Classifications:** **`P4A_PROTOCOL_VALIDATED`** + **`P4A_MULTI_PROCESS_VALIDATED`** -> **`P4A_CONDITIONAL_PASS`** | **`P4B_PHYSICAL_VALIDATION_PENDING`** | **`P4C_LIVE_PROVIDER_VALIDATION_PENDING`**.
 
 ---
 

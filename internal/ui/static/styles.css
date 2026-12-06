@@ -108,6 +108,7 @@ select, input, textarea {
 .btn-ok { background: var(--ok); color: #052010; }
 .btn-warn { background: var(--warn); color: #221400; }
 .btn-danger { background: var(--danger); color: #fff; }
+.btn-sm { min-height: 28px; padding: 4px 10px; font-size: 0.75rem; margin-right: 4px; margin-top: 6px; }
 
 .workspace-grid {
   display: grid;

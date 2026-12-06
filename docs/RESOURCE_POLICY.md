@@ -2,14 +2,15 @@
 
 ## 1. Control-Plane Memory, Cgroup & Concurrency Budgets
 
-- **Idle Control-Plane RSS Design Target:** `< 150 MB` (`haise serve` on Node B 8GB Legion; `16,464 KiB` measured on `devbox` with `--workers 4`).
-- **Active Control-Plane RSS Design Target:** `< 300 MB` (`21,140 KiB` CP / `50,944 KiB` PeakTreeRSS in P3 E2E; `18.70–19.70 MiB` CP across controlled P3 benchmarks).
-- **Worker Concurrency (`--workers [1..4]`):** Bounded global cap `4` (never exceeding `RequestedConcurrency` or `ResourceGovernor.EffectiveMaxConcurrency`).
+- **Idle Control-Plane RSS Design Target:** `< 150 MB` (`haise serve` on Node B 8GB Legion; `19,508 KiB` HTTPS `--local-workers 0` CP + `10,700–10,712 KiB` per runner in `verify_p4a_e2e.sh`; `18,340 KiB` in P3 E2E).
+- **Active Control-Plane RSS Design Target:** `< 300 MB` (`23,608 KiB` HTTPS CP / `17,332–17,424 KiB` per active runner in P4A E2E; `24,776 KiB` peak CP in P4 benchmarks; `22,552 KiB` CP / `43,300 KiB` PeakTreeRSS in P3 E2E).
+- **Worker Concurrency (`--workers [1..4]` & Cluster Global Cap):** Bounded global cap `4` across all local + remote slots combined (`ClusterScheduler` enforces `localActive + remoteActive <= globalMaxWorkers <= 4`).
+  - **Operator Policy Ceilings (`NodeOperatorPolicy`):** Server-side `MaxWorkers`, `MaxMemoryMB`, `AllowedProviders`, `AllowedWorkloadClasses`, and `RequireAggregateLimits` strictly override untrusted node self-reports.
   - **CPU-bound (`cpu`):** `min(RequestedConcurrency, effectiveCPUs)` -> **`2` on `devbox`** (`2` vCPUs).
   - **I/O-bound (`io`):** `min(RequestedConcurrency, effectiveCPUs * 2, 4)` -> **`4` on `devbox`** (`2` vCPUs) when RAM headroom holds.
-- **System Headroom & Cgroup v2 Guards:** Reserves `max(2048 MiB, 20% of totalMB)` on `> 4096 MiB` hosts (`min(1024 MiB, 25%)` on smaller hosts); reads cgroup v2 `memory.max/current`, `cpu.max`, and `pids.max/current`, defers below memory/PID headroom, and fails safe (`0` capacity) when host hardware specs are unknown.
+- **System Headroom & Delegated Cgroup v2 Guards:** Reserves `max(2048 MiB, 20% of totalMB)` on `> 4096 MiB` hosts (`min(1024 MiB, 25%)` on smaller hosts); `CgroupV2DelegatedEnforcer` enforces aggregate tree caps when delegated and **fails closed** (`ErrAggregateLimitsRequired` / `AGGREGATE_LIMITS_REQUIRED`) when `--require-aggregate-limits` or child policy demands delegation on undelegated hosts (`devbox` reports `AggregateLimitsEnforced = false`).
 - **SQLite Connections:** Single writer (`SetMaxOpenConns(1)`) in WAL mode to bound memory and eliminate write-lock contention.
-- **Output Excerpt Caps:** Command stdout/stderr buffers capped at `32 KiB` per execution record to avoid unbounded DB bloat.
+- **Output & Transfer Caps:** Command stdout/stderr buffers capped at `32 KiB`; P4 control JSON capped at `1 MiB` (`MaxControlBodyBytes`), source bundles `64 MiB`, and uploaded patch/archives bounded & verified via SHA-256.
 
 ---
 

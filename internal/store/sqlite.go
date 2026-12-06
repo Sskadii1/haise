@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Sskadii1/haise/internal/domain"
+	"github.com/Sskadii1/haise/internal/nodeproto"
 	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
 )
@@ -36,6 +37,11 @@ var (
 	ErrUnauthorizedScope    = errors.New("unauthorized modification scope")
 	ErrMissingDependency    = errors.New("missing child task dependency")
 	ErrInvalidArtifact      = errors.New("missing or tampered artifact reference")
+	ErrNodeRevoked          = errors.New("node is revoked")
+	ErrTokenExpired         = errors.New("token has expired")
+	ErrLeaseExpired         = errors.New("lease has expired")
+	ErrNodeIncompatible     = errors.New("node incompatible with workload requirements")
+	ErrInvalidPolicy        = errors.New("invalid node operator policy")
 )
 
 // SQLiteStore implements durable state persistence on top of SQLite WAL mode.
@@ -90,6 +96,10 @@ func OpenSQLite(dbPath string) (*SQLiteStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate v4: %w", err)
 	}
+	if err := migrateV5(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate v5: %w", err)
+	}
 
 	return &SQLiteStore{
 		db:          db,
@@ -110,6 +120,11 @@ func (s *SQLiteStore) now() time.Time {
 	fn := s.nowFn
 	s.mu.RUnlock()
 	return fn().UTC()
+}
+
+// Now returns the authoritative store clock time (overridable via SetNowFunc in tests).
+func (s *SQLiteStore) Now() time.Time {
+	return s.now()
 }
 
 // Close closes the underlying SQLite connection and subscriber channels.
@@ -1559,83 +1574,117 @@ func (s *SQLiteStore) RegisterNode(ctx context.Context, node domain.NodeInfo, ra
 		node.ID = "node-" + uuid.NewString()[:8]
 	}
 	if node.Status == "" {
-		node.Status = "online"
+		node.Status = string(domain.NodeStatusOnline)
+	}
+	if node.ProtocolVersion == "" {
+		node.ProtocolVersion = nodeproto.ProtocolVersion
 	}
 	now := s.now()
+	ts := formatTime(now)
 	node.LastHeartbeat = now
 	node.CreatedAt = now
+	node.UpdatedAt = now
 	node.TokenHash = hashToken(rawToken)
 	capsJSON, _ := json.Marshal(node.Capabilities)
+	telJSON := "{}"
+	if node.Telemetry != nil {
+		b, _ := json.Marshal(node.Telemetry)
+		telJSON = string(b)
+	}
+	polJSON := "{}"
+	if node.AuthorizedPolicy != nil {
+		pol := *node.AuthorizedPolicy
+		pol.Normalize()
+		b, _ := json.Marshal(pol)
+		polJSON = string(b)
+	}
+	var tokExp any
+	if node.TokenExpiresAt != nil {
+		tokExp = formatTime(*node.TokenExpiresAt)
+	}
 
 	_, err := s.db.ExecContext(
 		ctx,
-		`INSERT INTO nodes (id, name, role, capabilities_json, status, token_hash, last_heartbeat, lease_epoch, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO nodes (
+			id, name, role, protocol_version, capabilities_json, telemetry_json, authorized_policy_json,
+			status, token_hash, token_expires_at, last_heartbeat, lease_epoch, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(name) DO UPDATE SET
 		   role = excluded.role,
+		   protocol_version = excluded.protocol_version,
 		   capabilities_json = excluded.capabilities_json,
+		   telemetry_json = excluded.telemetry_json,
+		   authorized_policy_json = excluded.authorized_policy_json,
 		   status = excluded.status,
 		   token_hash = excluded.token_hash,
+		   token_expires_at = excluded.token_expires_at,
+		   revoked_at = NULL,
 		   last_heartbeat = excluded.last_heartbeat,
-		   lease_epoch = nodes.lease_epoch + 1`,
-		node.ID, node.Name, string(node.Role), string(capsJSON), node.Status, node.TokenHash, formatTime(now), node.LeaseEpoch, formatTime(now),
+		   lease_epoch = nodes.lease_epoch + 1,
+		   updated_at = excluded.updated_at`,
+		node.ID, node.Name, string(node.Role), node.ProtocolVersion, string(capsJSON), telJSON, polJSON,
+		node.Status, node.TokenHash, tokExp, ts, node.LeaseEpoch, ts, ts,
 	)
 	if err != nil {
 		return domain.NodeInfo{}, err
 	}
 
-	var storedID string
-	var epoch int64
-	if err := s.db.QueryRowContext(ctx, `SELECT id, lease_epoch FROM nodes WHERE name = ?`, node.Name).Scan(&storedID, &epoch); err != nil {
+	out, err := s.GetNodeByName(ctx, node.Name)
+	if err != nil {
 		return domain.NodeInfo{}, err
 	}
-	node.ID = storedID
-	node.LeaseEpoch = epoch
-	return node, nil
+	return out, nil
 }
 
 // HeartbeatNode authenticates a node by token hash and updates its liveness and capabilities.
 func (s *SQLiteStore) HeartbeatNode(ctx context.Context, nodeID, rawToken, status string, caps map[string]string) (domain.NodeInfo, error) {
 	now := s.now()
-	var existingHash string
-	err := s.db.QueryRowContext(ctx, `SELECT token_hash FROM nodes WHERE id = ?`, nodeID).Scan(&existingHash)
+	var existingHash, currStatus string
+	var tokExpStr, revStr sql.NullString
+	err := s.db.QueryRowContext(
+		ctx,
+		`SELECT token_hash, status, token_expires_at, revoked_at FROM nodes WHERE id = ?`,
+		nodeID,
+	).Scan(&existingHash, &currStatus, &tokExpStr, &revStr)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.NodeInfo{}, ErrNotFound
 		}
 		return domain.NodeInfo{}, err
 	}
-	if hashToken(rawToken) != existingHash {
+	if !hashEqual(rawToken, existingHash) {
 		return domain.NodeInfo{}, ErrInvalidAuth
 	}
-	if status == "" {
-		status = "online"
+	if currStatus == string(domain.NodeStatusRevoked) || (revStr.Valid && revStr.String != "") {
+		return domain.NodeInfo{}, ErrNodeRevoked
+	}
+	if expAt, pErr := parseNullTime(tokExpStr); pErr == nil && expAt != nil && !expAt.After(now) {
+		return domain.NodeInfo{}, ErrTokenExpired
+	}
+	if currStatus == string(domain.NodeStatusQuarantined) {
+		status = string(domain.NodeStatusQuarantined)
+	} else if currStatus == string(domain.NodeStatusDraining) && (status == "" || status == string(domain.NodeStatusOnline)) {
+		status = string(domain.NodeStatusDraining)
+	} else if status == "" {
+		status = string(domain.NodeStatusOnline)
 	}
 	capsJSON, _ := json.Marshal(caps)
+	ts := formatTime(now)
 	if _, err := s.db.ExecContext(
 		ctx,
-		`UPDATE nodes SET status = ?, capabilities_json = ?, last_heartbeat = ? WHERE id = ?`,
-		status, string(capsJSON), formatTime(now), nodeID,
+		`UPDATE nodes SET status = ?, capabilities_json = ?, last_heartbeat = ?, updated_at = ? WHERE id = ?`,
+		status, string(capsJSON), ts, ts, nodeID,
 	); err != nil {
 		return domain.NodeInfo{}, err
 	}
-	nodes, err := s.ListNodes(ctx)
-	if err != nil {
-		return domain.NodeInfo{}, err
-	}
-	for _, n := range nodes {
-		if n.ID == nodeID {
-			return n, nil
-		}
-	}
-	return domain.NodeInfo{}, ErrNotFound
+	return s.GetNode(ctx, nodeID)
 }
 
-// ListNodes returns all registered nodes.
+// ListNodes returns all registered nodes ordered by name.
 func (s *SQLiteStore) ListNodes(ctx context.Context) ([]domain.NodeInfo, error) {
 	rows, err := s.db.QueryContext(
 		ctx,
-		`SELECT id, name, role, capabilities_json, status, last_heartbeat, lease_epoch, created_at FROM nodes ORDER BY name ASC`,
+		`SELECT `+nodeSelectCols+` FROM nodes ORDER BY name ASC`,
 	)
 	if err != nil {
 		return nil, err
@@ -1644,15 +1693,10 @@ func (s *SQLiteStore) ListNodes(ctx context.Context) ([]domain.NodeInfo, error) 
 
 	var out []domain.NodeInfo
 	for rows.Next() {
-		var n domain.NodeInfo
-		var capsJSON, hbStr, createdStr string
-		if err := rows.Scan(&n.ID, &n.Name, &n.Role, &capsJSON, &n.Status, &hbStr, &n.LeaseEpoch, &createdStr); err != nil {
+		n, err := scanNodeInfo(rows)
+		if err != nil {
 			return nil, err
 		}
-		n.Capabilities = make(map[string]string)
-		_ = json.Unmarshal([]byte(capsJSON), &n.Capabilities)
-		n.LastHeartbeat, _ = parseTime(hbStr)
-		n.CreatedAt, _ = parseTime(createdStr)
 		out = append(out, n)
 	}
 	return out, rows.Err()
@@ -1802,6 +1846,9 @@ func (s *SQLiteStore) RecoverInFlightTasks(ctx context.Context, localOwnerPrefix
 		recovered = append(recovered, curr)
 	}
 	if err := s.recoverP3InFlight(ctx, localOwnerPrefix, now); err != nil {
+		return nil, err
+	}
+	if err := s.recoverP4InFlight(ctx, localOwnerPrefix, now); err != nil {
 		return nil, err
 	}
 	return recovered, nil

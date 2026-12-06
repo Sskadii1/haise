@@ -16,7 +16,7 @@ import (
 
 const childTaskSelectCols = `id, parent_task_id, parent_attempt, plan_task_id, title, module, approved_plan_hash, baseline_commit,
 	dependency_candidate_base, expected_interfaces_json, acceptance_criteria_json, authorized_scope_json,
-	verify_command, resource_request_json, execution_permissions_json, provider_id, account_id,
+	verify_command, resource_request_json, execution_permissions_json, target_node_id, provider_id, account_id,
 	assigned_worker_id, assigned_worker_role, priority, max_retries, retry_count, max_rework_cycles, rework_count,
 	budget_seconds, state, current_attempt, lease_owner, lease_token, lease_expires_at,
 	workspace_id, workspace_path, artifact_id, artifact_hash, diff_hash, integrated_commit,
@@ -33,7 +33,7 @@ func scanChildTask(scanner interface{ Scan(dest ...any) error }) (domain.ChildTa
 		&c.ID, &c.ParentTaskID, &c.ParentAttempt, &c.PlanTaskID, &c.Title, &c.Module,
 		&c.ApprovedPlanHash, &c.BaselineCommit, &c.DependencyCandidateBase,
 		&expIfacesJSON, &accCritJSON, &scopeJSON, &c.VerifyCommand, &resReqJSON, &permsJSON,
-		&c.ProviderID, &c.AccountID, &c.AssignedWorkerID, &c.AssignedWorkerRole,
+		&c.TargetNodeID, &c.ProviderID, &c.AccountID, &c.AssignedWorkerID, &c.AssignedWorkerRole,
 		&c.Priority, &c.MaxRetries, &c.RetryCount, &c.MaxReworkCycles, &c.ReworkCount,
 		&c.BudgetSeconds, &c.State, &c.CurrentAttempt, &c.LeaseOwner, &c.LeaseToken, &leaseExpStr,
 		&c.WorkspaceID, &c.WorkspacePath, &c.ArtifactID, &c.ArtifactHash, &c.DiffHash, &c.IntegratedCommit,
@@ -148,7 +148,7 @@ func updateChildTaskTx(ctx context.Context, tx *sql.Tx, c domain.ChildTask, wher
 
 	query := `UPDATE child_tasks SET
 		dependency_candidate_base = ?, authorized_scope_json = ?, resource_request_json = ?, execution_permissions_json = ?,
-		assigned_worker_id = ?, assigned_worker_role = ?,
+		target_node_id = ?, assigned_worker_id = ?, assigned_worker_role = ?,
 		retry_count = ?, rework_count = ?, state = ?, current_attempt = ?,
 		lease_owner = ?, lease_token = ?, lease_expires_at = ?,
 		workspace_id = ?, workspace_path = ?, artifact_id = ?, artifact_hash = ?, diff_hash = ?, integrated_commit = ?,
@@ -157,7 +157,7 @@ func updateChildTaskTx(ctx context.Context, tx *sql.Tx, c domain.ChildTask, wher
 		WHERE id = ?`
 	args := []any{
 		c.DependencyCandidateBase, string(scopeJSON), string(resReqJSON), string(permsJSON),
-		string(c.AssignedWorkerID), string(c.AssignedWorkerRole),
+		c.TargetNodeID, string(c.AssignedWorkerID), string(c.AssignedWorkerRole),
 		c.RetryCount, c.ReworkCount, string(c.State), c.CurrentAttempt,
 		c.LeaseOwner, c.LeaseToken, leaseExp,
 		c.WorkspaceID, c.WorkspacePath, c.ArtifactID, c.ArtifactHash, c.DiffHash, c.IntegratedCommit,
@@ -321,16 +321,16 @@ func (s *SQLiteStore) MaterializeChildGraph(ctx context.Context, parentTaskID st
 			`INSERT INTO child_tasks (
 				id, parent_task_id, parent_attempt, plan_task_id, title, module, approved_plan_hash, baseline_commit,
 				dependency_candidate_base, expected_interfaces_json, acceptance_criteria_json, authorized_scope_json,
-				verify_command, resource_request_json, execution_permissions_json, provider_id, account_id,
+				verify_command, resource_request_json, execution_permissions_json, target_node_id, provider_id, account_id,
 				assigned_worker_id, assigned_worker_role, priority, max_retries, retry_count, max_rework_cycles, rework_count,
 				budget_seconds, state, current_attempt, lease_owner, lease_token,
 				workspace_id, workspace_path, artifact_id, artifact_hash, diff_hash, integrated_commit,
 				result_json, conflict_report_json, rework_feedback_json, mast_failure_code, error_message,
 				queued_at, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, 0, '', 0, '', '', '', '', '', '', '', '', ?, '', '', ?, ?, ?)`,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, 0, '', 0, '', '', '', '', '', '', '', '', ?, '', '', ?, ?, ?)`,
 			c.ID, c.ParentTaskID, c.ParentAttempt, c.PlanTaskID, c.Title, c.Module, c.ApprovedPlanHash, c.BaselineCommit,
 			string(expIfacesJSON), string(accCritJSON), string(scopeJSON),
-			c.VerifyCommand, string(resReqJSON), string(permsJSON), c.ProviderID, c.AccountID,
+			c.VerifyCommand, string(resReqJSON), string(permsJSON), c.TargetNodeID, c.ProviderID, c.AccountID,
 			string(c.AssignedWorkerID), string(c.AssignedWorkerRole), c.Priority, c.MaxRetries, c.MaxReworkCycles,
 			c.BudgetSeconds, string(c.State), string(reworkJSON), queuedAt, formatTime(now), formatTime(now),
 		)
@@ -424,17 +424,21 @@ func (s *SQLiteStore) PromoteReadyChildTasks(ctx context.Context, parentTaskID s
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	rows, err := tx.QueryContext(
-		ctx,
-		`SELECT `+childTaskSelectCols+` FROM child_tasks c
-		 WHERE c.parent_task_id = ? AND c.parent_attempt = ? AND c.state IN (?, ?)
+	promoQuery := `SELECT ` + childTaskSelectCols + ` FROM child_tasks c
+		 WHERE c.parent_task_id = ?`
+	promoArgs := []any{parentTaskID}
+	if parentAttempt > 0 {
+		promoQuery += ` AND c.parent_attempt = ?`
+		promoArgs = append(promoArgs, parentAttempt)
+	}
+	promoQuery += ` AND c.state IN (?, ?)
 		   AND NOT EXISTS (
 		     SELECT 1 FROM child_task_dependencies d
 		     JOIN child_tasks dep ON d.depends_on_child_id = dep.id
 		     WHERE d.child_task_id = c.id AND dep.state != ?
-		   )`,
-		parentTaskID, parentAttempt, string(domain.ChildPending), string(domain.ChildReady), string(domain.ChildCompleted),
-	)
+		   )`
+	promoArgs = append(promoArgs, string(domain.ChildPending), string(domain.ChildReady), string(domain.ChildCompleted))
+	rows, err := tx.QueryContext(ctx, promoQuery, promoArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -471,23 +475,27 @@ func (s *SQLiteStore) PromoteReadyChildTasks(ctx context.Context, parentTaskID s
 	return s.attachChildDeps(ctx, promoted)
 }
 
-// ListReadyChildTasks returns QUEUED child tasks whose upstream dependencies are ALL COMPLETED.
+// ListReadyChildTasks returns QUEUED child tasks whose upstream dependencies are ALL COMPLETED (optionally filtered by parentAttempt if > 0).
 func (s *SQLiteStore) ListReadyChildTasks(ctx context.Context, parentTaskID string, parentAttempt int) ([]domain.ChildTask, error) {
 	if _, err := s.PromoteReadyChildTasks(ctx, parentTaskID, parentAttempt); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(
-		ctx,
-		`SELECT `+childTaskSelectCols+` FROM child_tasks c
-		 WHERE c.parent_task_id = ? AND c.parent_attempt = ? AND c.state = ?
+	readyQuery := `SELECT ` + childTaskSelectCols + ` FROM child_tasks c
+		 WHERE c.parent_task_id = ?`
+	readyArgs := []any{parentTaskID}
+	if parentAttempt > 0 {
+		readyQuery += ` AND c.parent_attempt = ?`
+		readyArgs = append(readyArgs, parentAttempt)
+	}
+	readyQuery += ` AND c.state = ?
 		   AND NOT EXISTS (
 		     SELECT 1 FROM child_task_dependencies d
 		     JOIN child_tasks dep ON d.depends_on_child_id = dep.id
 		     WHERE d.child_task_id = c.id AND dep.state != ?
 		   )
-		 ORDER BY c.priority DESC, c.created_at ASC, c.id ASC`,
-		parentTaskID, parentAttempt, string(domain.ChildQueued), string(domain.ChildCompleted),
-	)
+		 ORDER BY c.priority DESC, c.created_at ASC, c.id ASC`
+	readyArgs = append(readyArgs, string(domain.ChildQueued), string(domain.ChildCompleted))
+	rows, err := s.db.QueryContext(ctx, readyQuery, readyArgs...)
 	if err != nil {
 		return nil, err
 	}

@@ -71,6 +71,29 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/nodes/register", s.withAuth(s.handleRegisterNode))
 	s.mux.HandleFunc("POST /api/v1/nodes/heartbeat", s.withAuth(s.handleHeartbeatNode))
 
+	// P4 Operator Cluster Administration API (/api/v1/cluster/*, strictly operator bearer auth).
+	s.mux.HandleFunc("GET /api/v1/cluster", s.withAuth(s.handleGetClusterSnapshot))
+	s.mux.HandleFunc("POST /api/v1/cluster/enrollment-tokens", s.withAuth(s.handleCreateEnrollmentToken))
+	s.mux.HandleFunc("GET /api/v1/cluster/nodes", s.withAuth(s.handleClusterListNodes))
+	s.mux.HandleFunc("GET /api/v1/cluster/nodes/{id}", s.withAuth(s.handleClusterGetNode))
+	s.mux.HandleFunc("PUT /api/v1/cluster/nodes/{id}/policy", s.withAuth(s.handleUpdateNodePolicy))
+	s.mux.HandleFunc("POST /api/v1/cluster/nodes/{id}/drain", s.withAuth(s.handleNodeLifecycleAction("drain")))
+	s.mux.HandleFunc("POST /api/v1/cluster/nodes/{id}/resume", s.withAuth(s.handleNodeLifecycleAction("resume")))
+	s.mux.HandleFunc("POST /api/v1/cluster/nodes/{id}/quarantine", s.withAuth(s.handleNodeLifecycleAction("quarantine")))
+	s.mux.HandleFunc("POST /api/v1/cluster/nodes/{id}/revoke", s.withAuth(s.handleNodeLifecycleAction("revoke")))
+	s.mux.HandleFunc("POST /api/v1/cluster/nodes/{id}/rotate-token", s.withAuth(s.handleNodeLifecycleAction("rotate-token")))
+	s.mux.HandleFunc("GET /api/v1/cluster/assignments", s.withAuth(s.handleClusterListAssignments))
+
+	// P4 Node Runner Wire Protocol (/api/v1/node/v1/*, strictly node auth / single-use enrollment token).
+	s.mux.HandleFunc("POST /api/v1/node/v1/register", s.handleNodeRegister)
+	s.mux.HandleFunc("POST /api/v1/node/v1/heartbeat", s.withNodeAuth(s.handleNodeHeartbeat))
+	s.mux.HandleFunc("POST /api/v1/node/v1/poll", s.withNodeAuth(s.handleNodePoll))
+	s.mux.HandleFunc("GET /api/v1/node/v1/assignments/{id}/source", s.withNodeAuth(s.handleNodeDownloadSource))
+	s.mux.HandleFunc("POST /api/v1/node/v1/assignments/{id}/lease/renew", s.withNodeAuth(s.handleNodeRenewLease))
+	s.mux.HandleFunc("POST /api/v1/node/v1/assignments/{id}/events", s.withNodeAuth(s.handleNodeAssignmentEvents))
+	s.mux.HandleFunc("PUT /api/v1/node/v1/assignments/{id}/artifact", s.withNodeAuth(s.handleNodeUploadArtifact))
+	s.mux.HandleFunc("POST /api/v1/node/v1/assignments/{id}/result", s.withNodeAuth(s.handleNodeSubmitResult))
+
 	s.mux.HandleFunc("GET /api/v1/events", s.withAuth(s.handleEventsSSE))
 
 	// Serve embedded mobile-first web dashboard for root and static assets.

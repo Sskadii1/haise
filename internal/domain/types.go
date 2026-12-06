@@ -99,15 +99,25 @@ type AccountBinding struct {
 
 // NodeInfo describes a registered compute or client node.
 type NodeInfo struct {
-	ID            string            `json:"id"`
-	Name          string            `json:"name"`
-	Role          NodeRole          `json:"role"`
-	Capabilities  map[string]string `json:"capabilities"`
-	Status        string            `json:"status"` // online, offline, degraded
-	TokenHash     string            `json:"-"`
-	LastHeartbeat time.Time         `json:"last_heartbeat"`
-	LeaseEpoch    int64             `json:"lease_epoch"`
-	CreatedAt     time.Time         `json:"created_at"`
+	ID               string                `json:"id"`
+	Name             string                `json:"name"`
+	Role             NodeRole              `json:"role"`
+	ProtocolVersion  string                `json:"protocol_version,omitempty"`
+	Capabilities     map[string]string     `json:"capabilities"`
+	Telemetry        *NodeCapabilityReport `json:"telemetry,omitempty"`
+	AuthorizedPolicy *NodeOperatorPolicy   `json:"authorized_policy,omitempty"`
+	Status           string                `json:"status"` // online, degraded, draining, offline, quarantined, revoked
+	TokenHash        string                `json:"-"`
+	TokenExpiresAt   *time.Time            `json:"token_expires_at,omitempty"`
+	RevokedAt        *time.Time            `json:"revoked_at,omitempty"`
+	LastHeartbeat    time.Time             `json:"last_heartbeat"`
+	LeaseEpoch       int64                 `json:"lease_epoch"`
+	FailureCount     int                   `json:"failure_count,omitempty"`
+	LastError        string                `json:"last_error,omitempty"`
+	DrainReason      string                `json:"drain_reason,omitempty"`
+	QuarantineReason string                `json:"quarantine_reason,omitempty"`
+	CreatedAt        time.Time             `json:"created_at"`
+	UpdatedAt        time.Time             `json:"updated_at,omitempty"`
 }
 
 // Project represents a registered software engineering or research repository.

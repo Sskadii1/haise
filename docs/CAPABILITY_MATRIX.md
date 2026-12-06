@@ -45,11 +45,17 @@ Classification taxonomy strictly follows Phase P0 directive:
 | P3 MAST Guards (`FM-1.1` duplicates, `FM-1.4` deadlock, `FM-3.4..3.6`) | `VERIFIED_BY_TEST` | `internal/mast/detector.go` (`TestP3MASTDetectors`, `TestP3_15,18,19,34`) |
 | `linux-ns` Per-Process Limit Scope Disclosure (`AggregateLimitsEnforced=false`) | `VERIFIED_BY_TEST` | `internal/execsec/sandbox_linux.go`, `cmd/haise/main.go` (`TestP3_38`, `haise doctor`) |
 | Multi-Worker P3 APIs, Dashboard Panels & CLI (`haise pool`, `haise task graph`) | `VERIFIED_BY_TEST` | `internal/api/server.go`, `internal/ui/`, `cmd/haise/main.go` (`TestAPIP3PoolAndChildGraphEndpoints`, `verify_p3_e2e.sh`) |
-| Multi-Node Tailscale Execution & Remote Worker Placement | `REQUIRES_EXTENSION` | Node auth/heartbeat store ready; remote worker runner scheduled for **P4** |
+| P4A `haise.node.v1` Protocol, TLS 1.3/mTLS PKI & Strict Auth Separation | `VERIFIED_BY_TEST` | `internal/{nodeproto,transport,api/node_handlers}.go` (`TestP4_01..14`, `P4A_PROTOCOL_VALIDATED`) |
+| P4A Schema v5 (`node_assignments`, `node_enrollment_tokens`, `p4_metrics`) & Fenced Failover | `VERIFIED_BY_TEST` | `internal/store/sqlite_p4.go` (`TestSchemaV5*`, `TestDistributedAssignment*`, `TestP4_21..28,36`) |
+| P4A Remote Node Runner (`haise node run`) & Pull Placement w/ Policy Ceilings | `VERIFIED_BY_TEST` | `internal/{runner,controlplane/cluster_scheduler}.go` (`TestP4_15..20,35..38`, `verify_p4a_e2e.sh`, `P4A_MULTI_PROCESS_VALIDATED`) |
+| P4A Private Candidate Git Bundles & Resumable Chunked Patch/Archive Validation | `VERIFIED_BY_TEST` | `internal/controlplane/{workspace_lineage,cluster_scheduler}.go`, `nodeproto/archive.go` (`TestP4_10,11,29..34`) |
+| P4A Delegated Cgroup v2 Enforcer (`CgroupV2DelegatedEnforcer`, Fail-Closed Gate) | `VERIFIED_BY_TEST` | `internal/execsec/cgroup_v2.go` (`TestCgroupV2*`, `TestP4_13,19`; `aggregate_limits_enforced=false` disclosed on undelegated `devbox`) |
+| Physical Multi-Machine Cross-Host Execution (`P4B`: Node B + Node C + ThinkBook) | `DOCUMENTED_ONLY` | Runbook & discovery/smoke scripts delivered ([P4B_PHYSICAL_DEPLOYMENT.md](P4B_PHYSICAL_DEPLOYMENT.md)); `P4B_PHYSICAL_VALIDATION_PENDING` |
+| Live Multi-Node External CLI Debate/Execution (`P4C`: `codex`/`agy`/`copilot`) | `REQUIRES_EXTENSION` | `CONFIG_BLOCKER` on `devbox` (`P4C_LIVE_PROVIDER_VALIDATION_PENDING`, [P4C_LIVE_PROVIDER_VALIDATION.md](P4C_LIVE_PROVIDER_VALIDATION.md)) |
 | Google Colab Ephemeral Compute Provider (`google-colab-cli`) | `DOCUMENTED_ONLY` | Upstream `google-colab-cli` audited (Linux/macOS only); Go wrapper scheduled for **P5** |
 | Local LLM Supervisor & Shadow-Mode Benchmark Harness (`llama.cpp`) | `REQUIRES_EXTENSION` | Deterministic shadow stub in P1; local LLM integration scheduled for **P6** |
 | Security (ARTEX/Shannon) & MMO (`n8n`) Workflows | `REQUIRES_EXTENSION` | Policy gates present; domain adapters scheduled for **P8** |
 | Gas City (`gc` + `bd` + `dolt`) Direct Embedding | `NOT_SUPPORTED` | Rejected in P0 (`internal/` boundary, Go 1.27.4 vs 1.24, Dolt/8GB footprint) |
 | Windows Native `google-colab-cli` Execution | `NOT_SUPPORTED` | Verified unsupported in `googlecolab/google-colab-cli` README & Issue #83 |
 | Automatic Provider Account Rotation | `NOT_SUPPORTED` | Explicitly prohibited by Section 4 & `policy.ValidateProviderAccounts` |
-| ThinkBook (Node A) exact CPU/GPU & Desktop (Node C) actual RAM | `UNKNOWN` | Pending local hardware discovery on those physical machines |
+| ThinkBook (Node A) exact CPU/GPU & Desktop (Node C) actual RAM | `UNKNOWN` | Pending running `scripts/p4b_discover_node.sh` directly on those physical hosts |

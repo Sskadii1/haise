@@ -236,6 +236,38 @@ func (r *Runner) Run(ctx context.Context, req ExecutionRequest) (*ExecutionResul
 	}
 
 	backend := r.SelectBackend(ctx, req.PreferredBackend, req.TrustClass)
+	if req.RequireAggregateLimits {
+		st := backend.Probe(ctx)
+		if !st.Available {
+			reason := st.BlockerReason
+			if reason == "" {
+				reason = "selected sandbox backend unavailable"
+			}
+			return &ExecutionResult{
+				OperationID:    resolved.OperationID,
+				DisplayCommand: resolved.DisplayCommand,
+				Backend:        backend.Kind(),
+				SpecSHA256:     resolved.SpecSHA256,
+				ExitCode:       -1,
+				Blocked:        true,
+				DenialReason:   reason,
+			}, fmt.Errorf("%w: %s", ErrSandboxBlocker, reason)
+		}
+		if !st.AggregateLimitsEnforced {
+			reason := fmt.Sprintf("backend %s does not enforce aggregate cgroup/container resource limits (%s)", backend.Kind(), st.LimitScopeNote)
+			return &ExecutionResult{
+				OperationID:             resolved.OperationID,
+				DisplayCommand:          resolved.DisplayCommand,
+				Backend:                 backend.Kind(),
+				SpecSHA256:              resolved.SpecSHA256,
+				ExitCode:                -1,
+				Blocked:                 true,
+				DenialReason:            reason,
+				AggregateLimitsEnforced: false,
+			}, fmt.Errorf("%w: %s", ErrAggregateLimitsRequired, reason)
+		}
+	}
+
 	res, execErr := backend.Execute(ctx, resolved)
 	if res == nil {
 		res = &ExecutionResult{
@@ -256,6 +288,10 @@ func (r *Runner) Run(ctx context.Context, req ExecutionRequest) (*ExecutionResul
 }
 
 func runBoundedProcess(ctx context.Context, cmd *exec.Cmd, resolved *ResolvedExecution, backend BackendKind) (*ExecutionResult, error) {
+	return runBoundedProcessWithCgroup(ctx, cmd, resolved, backend, nil)
+}
+
+func runBoundedProcessWithCgroup(ctx context.Context, cmd *exec.Cmd, resolved *ResolvedExecution, backend BackendKind, cg *CgroupJobHandle) (*ExecutionResult, error) {
 	execCtx, cancel := context.WithTimeout(ctx, resolved.Timeout)
 	defer cancel()
 
@@ -269,6 +305,9 @@ func runBoundedProcess(ctx context.Context, cmd *exec.Cmd, resolved *ResolvedExe
 
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
+		if cg != nil {
+			cg.KillAndCleanup()
+		}
 		return &ExecutionResult{
 			OperationID:    resolved.OperationID,
 			DisplayCommand: resolved.DisplayCommand,
@@ -281,6 +320,32 @@ func runBoundedProcess(ctx context.Context, cmd *exec.Cmd, resolved *ResolvedExe
 		}, err
 	}
 
+	pgid := cmd.Process.Pid
+	attachOK := false
+	if cg != nil {
+		if attachErr := cg.AttachPID(pgid); attachErr != nil {
+			if resolved.RequireAggregateLimits {
+				_ = syscall.Kill(-pgid, syscall.SIGKILL)
+				_ = cmd.Wait()
+				cg.KillAndCleanup()
+				return &ExecutionResult{
+					OperationID:    resolved.OperationID,
+					DisplayCommand: resolved.DisplayCommand,
+					Backend:        backend,
+					SpecSHA256:     resolved.SpecSHA256,
+					ExitCode:       -1,
+					Blocked:        true,
+					DenialReason:   fmt.Sprintf("attach pid to job cgroup: %v", attachErr),
+					Duration:       time.Since(start),
+				}, fmt.Errorf("%w: attach pid %d to job cgroup: %v", ErrAggregateLimitsRequired, pgid, attachErr)
+			}
+			cg.KillAndCleanup()
+			cg = nil
+		} else {
+			attachOK = true
+		}
+	}
+
 	done := make(chan error, 1)
 	go func() {
 		done <- cmd.Wait()
@@ -288,14 +353,24 @@ func runBoundedProcess(ctx context.Context, cmd *exec.Cmd, resolved *ResolvedExe
 
 	var waitErr error
 	timedOut := false
-	pgid := cmd.Process.Pid
 
 	select {
 	case waitErr = <-done:
 	case <-execCtx.Done():
 		timedOut = errors.Is(execCtx.Err(), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.Canceled)
+		if cg != nil {
+			cg.Kill()
+		}
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		waitErr = <-done
+	}
+
+	var cgStats CgroupJobStats
+	aggEnforced := false
+	if cg != nil {
+		cgStats = cg.ReadStats()
+		aggEnforced = attachOK
+		cg.KillAndCleanup()
 	}
 
 	exitCode := 0
@@ -309,17 +384,21 @@ func runBoundedProcess(ctx context.Context, cmd *exec.Cmd, resolved *ResolvedExe
 	}
 
 	res := &ExecutionResult{
-		OperationID:     resolved.OperationID,
-		DisplayCommand:  resolved.DisplayCommand,
-		Backend:         backend,
-		SpecSHA256:      resolved.SpecSHA256,
-		ExitCode:        exitCode,
-		Stdout:          stdoutBuf.String(),
-		Stderr:          stderrBuf.String(),
-		StdoutTruncated: stdoutBuf.truncated,
-		StderrTruncated: stderrBuf.truncated,
-		Duration:        time.Since(start),
-		TimedOut:        timedOut,
+		OperationID:             resolved.OperationID,
+		DisplayCommand:          resolved.DisplayCommand,
+		Backend:                 backend,
+		SpecSHA256:              resolved.SpecSHA256,
+		ExitCode:                exitCode,
+		Stdout:                  stdoutBuf.String(),
+		Stderr:                  stderrBuf.String(),
+		StdoutTruncated:         stdoutBuf.truncated,
+		StderrTruncated:         stderrBuf.truncated,
+		Duration:                time.Since(start),
+		TimedOut:                timedOut,
+		AggregateLimitsEnforced: aggEnforced,
+		CgroupPeakMemoryBytes:   cgStats.PeakMemoryBytes,
+		CgroupCPUUsageUS:        cgStats.CPUUsageUS,
+		CgroupPeakPIDs:          cgStats.PeakPIDs,
 	}
 
 	if execCtx.Err() != nil {

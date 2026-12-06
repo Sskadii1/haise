@@ -30,6 +30,11 @@ type Config struct {
 	MaxWorkers              int
 	RequestedWorkers        int
 	GovernorExplicitZero    bool
+	DisableLocalWorkers     bool
+	HeartbeatTimeout        time.Duration
+	RequireAggregateLimits  bool
+	MaxSourceBytes          int64
+	MaxArtifactBytes        int64
 	SystemResources         SystemResourcesProvider
 	ProviderConcurrencyCaps map[string]int
 	UnknownQuotaProviders   map[string]bool
@@ -52,12 +57,14 @@ type Engine struct {
 	pool       *WorkerPool
 	candMgr    *CandidateManager
 	integrator *Integrator
+	cluster    *ClusterScheduler
 
 	sem    chan struct{}
 	wakeCh chan struct{}
 
 	mu            sync.Mutex
 	activeCancels map[string]context.CancelFunc
+	p3Wakes       map[string]func()
 	wg            sync.WaitGroup
 }
 
@@ -135,24 +142,31 @@ func NewEngine(cfg Config, st *store.SQLiteStore, compute provider.ComputeProvid
 	integrator := NewIntegrator(st, compute, candMgr)
 
 	e := &Engine{
-		cfg:         cfg,
-		store:       st,
-		compute:     compute,
-		providers:   provMap,
-		coordinator: debate.NewCoordinator(st, compute, provMap, cfg.NodeID, provider.ReadSelfRSSBytes),
-		governor:    gov,
-		pool:        pool,
-		candMgr:     candMgr,
-		integrator:  integrator,
-		sem:         make(chan struct{}, cfg.MaxWorkers),
-		wakeCh:      make(chan struct{}, 16),
+		cfg:           cfg,
+		store:         st,
+		compute:       compute,
+		providers:     provMap,
+		coordinator:   debate.NewCoordinator(st, compute, provMap, cfg.NodeID, provider.ReadSelfRSSBytes),
+		governor:      gov,
+		pool:          pool,
+		candMgr:       candMgr,
+		integrator:    integrator,
+		sem:           make(chan struct{}, cfg.MaxWorkers),
+		wakeCh:        make(chan struct{}, 16),
 		activeCancels: make(map[string]context.CancelFunc),
+		p3Wakes:       make(map[string]func()),
 		localNode: domain.NodeInfo{
 			ID:   cfg.NodeID,
 			Name: cfg.NodeName,
 			Role: cfg.NodeRole,
 		},
 	}
+
+	localCap := reqWorkers
+	if cfg.DisableLocalWorkers {
+		localCap = 0
+	}
+	e.cluster = NewClusterScheduler(st, candMgr, cfg, localCap, e.Wake, e.wakeP3Parent)
 
 	_ = os.MkdirAll(filepath.Join(cfg.DataDir, "artifacts"), 0o755)
 	return e, nil
@@ -230,6 +244,32 @@ func (e *Engine) Compute() provider.ComputeProvider {
 	return e.compute
 }
 
+// Cluster returns the distributed cluster scheduler attached to this control-plane Engine.
+func (e *Engine) Cluster() *ClusterScheduler {
+	return e.cluster
+}
+
+func (e *Engine) registerP3Wake(parentTaskID string, fn func()) {
+	e.mu.Lock()
+	e.p3Wakes[parentTaskID] = fn
+	e.mu.Unlock()
+}
+
+func (e *Engine) unregisterP3Wake(parentTaskID string) {
+	e.mu.Lock()
+	delete(e.p3Wakes, parentTaskID)
+	e.mu.Unlock()
+}
+
+func (e *Engine) wakeP3Parent(parentTaskID string) {
+	e.mu.Lock()
+	fn := e.p3Wakes[parentTaskID]
+	e.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
 func (e *Engine) loop(ctx context.Context) {
 	defer e.wg.Done()
 	ticker := time.NewTicker(e.cfg.PollInterval)
@@ -251,6 +291,9 @@ func (e *Engine) loop(ctx context.Context) {
 func (e *Engine) tick(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
+	}
+	if e.cluster != nil {
+		_ = e.cluster.SweepLiveness(ctx)
 	}
 	e.validateSubmitted(ctx)
 	e.dispatchReady(ctx)
