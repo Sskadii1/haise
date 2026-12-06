@@ -1,6 +1,6 @@
 # HAISE Phase P4B Physical Deployment Guide (Node B Control Plane + Node C / ThinkBook)
 
-> **Status:** **`P4B_PHYSICAL_VALIDATION_PENDING`** — Do NOT treat `devbox` loopback results as physical multi-host measurements. Use [`P4B_OPERATOR_QUICKSTART.md`](P4B_OPERATOR_QUICKSTART.md) for the complete 12+10 step operator walkthrough, reproducible build (`CGO_ENABLED=0`), ACLs, and troubleshooting.
+> **Status:** **`P4B_PHYSICAL_VALIDATION_PENDING`** / **`P4B1_HOTFIX_CANDIDATE_PHYSICAL_VALIDATION_PENDING`** — Do NOT treat `devbox` loopback results as physical multi-host measurements. Use [`P4B_OPERATOR_QUICKSTART.md`](P4B_OPERATOR_QUICKSTART.md) for the complete 12+10 step operator walkthrough, [`scripts/p4b_legion_launcher.ps1`](../scripts/p4b_legion_launcher.ps1) for one-command Windows 11 + WSL2 Legion launch/verification, and [`P4B1_BROWSER_AUTH_TLS_ANALYSIS.md`](P4B1_BROWSER_AUTH_TLS_ANALYSIS.md) for browser auth and Windows Schannel TLS guidance.
 
 ---
 

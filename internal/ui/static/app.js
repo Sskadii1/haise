@@ -1,25 +1,89 @@
+const AuthState = Object.freeze({
+  UNAUTHENTICATED: 'UNAUTHENTICATED',
+  AUTHENTICATING: 'AUTHENTICATING',
+  AUTHENTICATED: 'AUTHENTICATED',
+  SESSION_EXPIRED: 'SESSION_EXPIRED',
+  AUTH_ERROR: 'AUTH_ERROR',
+  CONNECTION_ERROR: 'CONNECTION_ERROR',
+});
+
+const SESSION_TOKEN_KEY = 'haise_session_token';
+const LEGACY_LOCAL_TOKEN_KEY = 'haise_token';
+const POLL_INTERVAL_MS = 10000;
+const SSE_BASE_BACKOFF_MS = 1000;
+const SSE_MAX_BACKOFF_MS = 30000;
+const UNSAFE_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+let authState = AuthState.UNAUTHENTICATED;
+let activeToken = '';
+let authInFlight = null;
+let sessionGeneration = 0;
+
 let selectedTaskId = null;
 let lastSeq = 0;
-let eventSource = null;
+let pollTimer = null;
+let sseRefreshTimer = null;
 
-async function api(path, opts = {}) {
-  const token = localStorage.getItem('haise_token') || '';
-  const headers = { ...(opts.headers || {}) };
-  if (token) headers['Authorization'] = 'Bearer ' + token;
-  if (opts.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
-  const res = await fetch(path, { ...opts, headers });
-  if (res.status === 401) {
-    const t = prompt('Enter HAISE bearer auth token:');
-    if (t) {
-      localStorage.setItem('haise_token', t.trim());
-      return api(path, opts);
-    }
+let sseAbortController = null;
+let sseReconnectTimer = null;
+let sseConnectionId = 0;
+let sseAttempt = 0;
+let sseStatus = 'paused'; // paused | connecting | connected | reconnecting | auth_required | disconnected
+
+class ApiError extends Error {
+  constructor(message, { kind = 'http', status = 0, method = 'GET', path = '' } = {}) {
+    super(message);
+    this.name = 'ApiError';
+    this.kind = kind; // auth_401 | auth_403 | server_5xx | network_or_tls | client_4xx | aborted
+    this.status = status;
+    this.method = method;
+    this.path = path;
   }
-  const text = await res.text();
-  let data = null;
-  try { data = text ? JSON.parse(text) : {}; } catch { data = { raw: text }; }
-  if (!res.ok) throw new Error(data.error || res.statusText);
-  return data;
+}
+
+function scrubLegacyStorage() {
+  try {
+    localStorage.removeItem(LEGACY_LOCAL_TOKEN_KEY);
+  } catch {}
+}
+
+function readSessionToken() {
+  try {
+    return (sessionStorage.getItem(SESSION_TOKEN_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function writeSessionToken(token) {
+  try {
+    if (token) {
+      sessionStorage.setItem(SESSION_TOKEN_KEY, token);
+    } else {
+      sessionStorage.removeItem(SESSION_TOKEN_KEY);
+    }
+  } catch {}
+}
+
+function clearCredentials() {
+  activeToken = '';
+  writeSessionToken('');
+  scrubLegacyStorage();
+  const input = document.getElementById('authTokenInput');
+  if (input) input.value = '';
+}
+
+function sanitizeMessage(msg, candidateToken = '') {
+  let out = String(msg ?? '').trim();
+  if (activeToken && activeToken.length >= 6) {
+    out = out.split(activeToken).join('[REDACTED]');
+  }
+  if (candidateToken && candidateToken.length >= 6) {
+    out = out.split(candidateToken).join('[REDACTED]');
+  }
+  out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]');
+  out = out.replace(/\b[0-9a-f]{48,}\b/gi, '[REDACTED]');
+  return out;
 }
 
 function escapeHtml(s) {
@@ -28,27 +92,410 @@ function escapeHtml(s) {
   }[c]));
 }
 
+function setSSEBadge(statusKey, label, pillClass) {
+  sseStatus = statusKey;
+  const badge = document.getElementById('sseBadge');
+  if (!badge) return;
+  badge.textContent = label;
+  badge.className = `pill ${pillClass}`;
+}
+
+function setAuthAlert(message, variant = 'info') {
+  const el = document.getElementById('authMessage');
+  if (!el) return;
+  if (!message) {
+    el.textContent = '';
+    el.className = 'auth-alert hidden';
+    return;
+  }
+  el.textContent = sanitizeMessage(message);
+  el.className = `auth-alert auth-alert-${variant}`;
+}
+
+function setDashboardBanner(message, variant = 'warn') {
+  const banner = document.getElementById('dashboardBanner');
+  const text = document.getElementById('dashboardBannerText');
+  if (!banner || !text) return;
+  if (!message) {
+    text.textContent = '';
+    banner.className = 'auth-alert hidden';
+    return;
+  }
+  text.textContent = sanitizeMessage(message);
+  banner.className = `auth-alert auth-alert-${variant}`;
+}
+
+function updateAuthUI(alertMessage = null, alertVariant = 'info') {
+  document.body.dataset.authState = authState;
+
+  const authBadge = document.getElementById('authBadge');
+  const gateState = document.getElementById('authGateState');
+  const authGate = document.getElementById('authGate');
+  const dashboardMain = document.getElementById('dashboardMain');
+  const btnLogout = document.getElementById('btnLogout');
+  const tokenInput = document.getElementById('authTokenInput');
+  const submitBtn = document.getElementById('btnAuthSubmit');
+  const clearBtn = document.getElementById('btnAuthClear');
+
+  if (gateState) gateState.textContent = authState;
+  if (authBadge) {
+    authBadge.textContent = `Auth: ${authState}`;
+    if (authState === AuthState.AUTHENTICATED) {
+      authBadge.className = 'pill pill-ok';
+    } else if (authState === AuthState.AUTH_ERROR || authState === AuthState.SESSION_EXPIRED) {
+      authBadge.className = 'pill pill-danger';
+    } else {
+      authBadge.className = 'pill pill-warn';
+    }
+  }
+
+  const isAuthed = authState === AuthState.AUTHENTICATED;
+  const isChecking = authState === AuthState.AUTHENTICATING;
+  if (authGate) authGate.classList.toggle('hidden', isAuthed);
+  if (dashboardMain) dashboardMain.classList.toggle('hidden', !isAuthed);
+  if (btnLogout) btnLogout.classList.toggle('hidden', !isAuthed);
+
+  if (tokenInput) tokenInput.disabled = isChecking;
+  if (submitBtn) {
+    submitBtn.disabled = isChecking;
+    submitBtn.textContent = isChecking ? 'Validating...' : 'Sign In';
+  }
+  if (clearBtn) clearBtn.disabled = isChecking;
+
+  if (alertMessage !== null) {
+    setAuthAlert(alertMessage, alertVariant);
+  }
+}
+
+function transitionAuthState(nextState, alertMessage = null, alertVariant = 'info') {
+  authState = nextState;
+  updateAuthUI(alertMessage, alertVariant);
+}
+
+function stopPolling() {
+  if (pollTimer !== null) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+  if (sseRefreshTimer !== null) {
+    clearTimeout(sseRefreshTimer);
+    sseRefreshTimer = null;
+  }
+}
+
+function disconnectSSE(nextStatus = 'paused', label = 'SSE: Paused', pillClass = 'pill-neutral', resetBackoff = true) {
+  sseConnectionId += 1;
+  if (sseReconnectTimer !== null) {
+    clearTimeout(sseReconnectTimer);
+    sseReconnectTimer = null;
+  }
+  if (sseAbortController) {
+    try { sseAbortController.abort(); } catch {}
+    sseAbortController = null;
+  }
+  if (resetBackoff) {
+    sseAttempt = 0;
+  }
+  setSSEBadge(nextStatus, label, pillClass);
+}
+
+function clearDashboardViews() {
+  selectedTaskId = null;
+  lastSeq = 0;
+  setDashboardBanner('');
+
+  const resetText = [
+    ['rssBadge', 'RSS: -- MB'],
+    ['ramBadge', 'Host RAM: --'],
+    ['poolBadge', 'Pool: 0/0'],
+    ['poolCapSummary', '0 / 0 slots'],
+    ['clusterSummaryBadge', '0 online'],
+    ['taskCount', '0'],
+  ];
+  for (const [id, val] of resetText) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = val;
+  }
+
+  const taskList = document.getElementById('taskList');
+  if (taskList) taskList.innerHTML = '<div class="empty-state">No tasks yet.</div>';
+  const inspEmpty = document.getElementById('inspectorEmpty');
+  const inspBody = document.getElementById('inspectorBody');
+  if (inspEmpty) inspEmpty.classList.remove('hidden');
+  if (inspBody) inspBody.classList.add('hidden');
+
+  for (const id of ['poolMetricsGrid', 'poolSlotsGrid', 'poolDecisionsFeed', 'nodeList', 'clusterAssignmentsList', 'eventFeed']) {
+    const el = document.getElementById(id);
+    if (el) el.innerHTML = '';
+  }
+
+  for (const modalId of ['projectModal', 'taskModal']) {
+    const m = document.getElementById(modalId);
+    if (m) m.classList.add('hidden');
+  }
+}
+
+function stopDashboardServices(sseState = 'paused', sseLabel = 'SSE: Paused', ssePill = 'pill-neutral') {
+  stopPolling();
+  disconnectSSE(sseState, sseLabel, ssePill);
+}
+
+function handleUnauthorized(source, method = 'GET', generation = sessionGeneration) {
+  // Single-flight idempotent guard: concurrent 401s from the same session collapse into ONE state transition.
+  if (generation !== sessionGeneration) return;
+  if (authState !== AuthState.AUTHENTICATED) return;
+
+  sessionGeneration += 1;
+  clearCredentials();
+  stopDashboardServices('auth_required', 'SSE: Auth Required', 'pill-danger');
+  clearDashboardViews();
+
+  const isUnsafe = UNSAFE_HTTP_METHODS.has(String(method || 'GET').toUpperCase());
+  const msg = isUnsafe
+    ? 'Session expired or credentials were revoked (HTTP 401). Sign in again — your pending write action was NOT automatically replayed.'
+    : 'Session expired or operator credentials were revoked (HTTP 401). Sign in with a valid bearer token to continue.';
+
+  transitionAuthState(AuthState.SESSION_EXPIRED, msg, 'error');
+}
+
+function handleForbidden(source, generation = sessionGeneration) {
+  if (generation !== sessionGeneration) return;
+  if (authState !== AuthState.AUTHENTICATED) return;
+
+  sessionGeneration += 1;
+  clearCredentials();
+  stopDashboardServices('auth_required', 'SSE: Auth Required', 'pill-danger');
+  clearDashboardViews();
+  transitionAuthState(
+    AuthState.AUTH_ERROR,
+    'Access forbidden (HTTP 403). Your operator credentials are not permitted to access this resource.',
+    'error'
+  );
+}
+
+function classifyFetchFailure(err, isHttps = window.location.protocol === 'https:') {
+  const raw = String(err && err.message ? err.message : err || '');
+  const tlsHint = isHttps
+    ? ' Verify the control plane is running and that the browser trusts the HTTPS/TLS certificate (ca.crt).'
+    : ' Verify the control plane process is running and reachable.';
+  return `Connection failed (network or TLS error).${tlsHint}${raw ? ' Details: ' + sanitizeMessage(raw) : ''}`;
+}
+
+async function authenticate(rawToken, { fromReload = false } = {}) {
+  const candidate = String(rawToken || '').trim();
+  if (!candidate) {
+    transitionAuthState(AuthState.AUTH_ERROR, 'Enter a non-empty operator bearer token.', 'error');
+    return false;
+  }
+
+  // Single-flight authentication: coalesce duplicate submissions while validation is in progress.
+  if (authInFlight) {
+    return authInFlight;
+  }
+
+  stopDashboardServices('paused', 'SSE: Paused', 'pill-neutral');
+  transitionAuthState(
+    AuthState.AUTHENTICATING,
+    fromReload ? 'Validating saved session credentials...' : 'Validating operator bearer token against /api/v1/health...',
+    'info'
+  );
+
+  const attemptPromise = (async () => {
+    let res;
+    try {
+      res = await fetch('/api/v1/health', {
+        method: 'GET',
+        headers: {
+          'Authorization': 'Bearer ' + candidate,
+          'Accept': 'application/json',
+        },
+        cache: 'no-store',
+      });
+    } catch (err) {
+      if (!fromReload) clearCredentials();
+      transitionAuthState(AuthState.CONNECTION_ERROR, classifyFetchFailure(err), 'warn');
+      return false;
+    }
+
+    const text = await res.text();
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch { data = {}; }
+
+    if (res.status === 401) {
+      clearCredentials();
+      if (fromReload) {
+        transitionAuthState(
+          AuthState.SESSION_EXPIRED,
+          'Saved session credentials expired or were revoked (HTTP 401). Sign in again.',
+          'error'
+        );
+      } else {
+        transitionAuthState(
+          AuthState.AUTH_ERROR,
+          'Authentication failed (HTTP 401): invalid operator bearer token.',
+          'error'
+        );
+      }
+      return false;
+    }
+
+    if (res.status === 403) {
+      clearCredentials();
+      transitionAuthState(
+        AuthState.AUTH_ERROR,
+        'Access denied (HTTP 403): token is not authorized for control-plane operator access.',
+        'error'
+      );
+      return false;
+    }
+
+    if (res.status >= 500) {
+      const detail = sanitizeMessage(data.error || res.statusText || 'internal server error', candidate);
+      transitionAuthState(
+        AuthState.CONNECTION_ERROR,
+        `Control plane server error (HTTP ${res.status}): ${detail}`,
+        'warn'
+      );
+      return false;
+    }
+
+    if (!res.ok) {
+      const detail = sanitizeMessage(data.error || res.statusText || 'unexpected response', candidate);
+      transitionAuthState(
+        AuthState.AUTH_ERROR,
+        `Authentication rejected (HTTP ${res.status}): ${detail}`,
+        'error'
+      );
+      return false;
+    }
+
+    // Verified against /api/v1/health: establish authenticated session.
+    sessionGeneration += 1;
+    activeToken = candidate;
+    writeSessionToken(candidate);
+    scrubLegacyStorage();
+    const input = document.getElementById('authTokenInput');
+    if (input) input.value = '';
+
+    transitionAuthState(AuthState.AUTHENTICATED, '', 'info');
+    setDashboardBanner('');
+    renderHealthSnapshot(data);
+    await startDashboardServices(sessionGeneration);
+    return true;
+  })();
+
+  authInFlight = attemptPromise;
+  try {
+    return await attemptPromise;
+  } finally {
+    if (authInFlight === attemptPromise) {
+      authInFlight = null;
+    }
+  }
+}
+
+function logout() {
+  sessionGeneration += 1;
+  authInFlight = null;
+  clearCredentials();
+  stopDashboardServices('paused', 'SSE: Paused', 'pill-neutral');
+  clearDashboardViews();
+  transitionAuthState(AuthState.UNAUTHENTICATED, 'Signed out. Session credentials cleared.', 'info');
+}
+
+async function api(path, opts = {}) {
+  const method = String(opts.method || 'GET').toUpperCase();
+  if (authState !== AuthState.AUTHENTICATED || !activeToken) {
+    throw new ApiError('Not authenticated', { kind: 'auth_401', status: 401, method, path });
+  }
+
+  const gen = sessionGeneration;
+  const headers = { ...(opts.headers || {}) };
+  headers['Authorization'] = 'Bearer ' + activeToken;
+  if (opts.body && !headers['Content-Type']) {
+    headers['Content-Type'] = 'application/json';
+  }
+
+  let res;
+  try {
+    res = await fetch(path, { ...opts, method, headers, cache: 'no-store' });
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      throw new ApiError('Request aborted', { kind: 'aborted', method, path });
+    }
+    if (gen === sessionGeneration && authState === AuthState.AUTHENTICATED) {
+      setDashboardBanner(classifyFetchFailure(err), 'warn');
+    }
+    throw new ApiError(classifyFetchFailure(err), { kind: 'network_or_tls', method, path });
+  }
+
+  // Never recursively retry on 401 or replay unsafe mutations.
+  if (res.status === 401) {
+    handleUnauthorized('api:' + path, method, gen);
+    throw new ApiError('Unauthorized (HTTP 401)', { kind: 'auth_401', status: 401, method, path });
+  }
+  if (res.status === 403) {
+    handleForbidden('api:' + path, gen);
+    throw new ApiError('Forbidden (HTTP 403)', { kind: 'auth_403', status: 403, method, path });
+  }
+
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : {}; } catch { data = { raw: text }; }
+
+  if (res.status >= 500) {
+    const msg = sanitizeMessage(data.error || res.statusText || 'server error');
+    if (gen === sessionGeneration && authState === AuthState.AUTHENTICATED) {
+      setDashboardBanner(`Control plane error (HTTP ${res.status}): ${msg}`, 'warn');
+    }
+    throw new ApiError(msg, { kind: 'server_5xx', status: res.status, method, path });
+  }
+
+  if (!res.ok) {
+    const msg = sanitizeMessage(data.error || res.statusText || `HTTP ${res.status}`);
+    throw new ApiError(msg, { kind: 'client_4xx', status: res.status, method, path });
+  }
+
+  if (gen === sessionGeneration && authState === AuthState.AUTHENTICATED) {
+    setDashboardBanner('');
+  }
+  return data;
+}
+
+function renderHealthSnapshot(h) {
+  if (!h) return;
+  if (h.resources && typeof h.resources.process_rss_mb === 'number') {
+    document.getElementById('rssBadge').textContent = `RSS: ${h.resources.process_rss_mb.toFixed(1)} MB`;
+  }
+  if (h.hardware && h.hardware.total_ram_bytes) {
+    const availMB = Math.round(h.hardware.avail_ram_bytes / (1024 * 1024));
+    const totalMB = Math.round(h.hardware.total_ram_bytes / (1024 * 1024));
+    document.getElementById('ramBadge').textContent = `Host RAM: ${availMB}/${totalMB} MB free`;
+  }
+  if (h.pool) renderPoolSnapshot(h.pool);
+}
+
 async function refreshHealth() {
+  if (authState !== AuthState.AUTHENTICATED) return;
   try {
     const h = await api('/api/v1/health');
-    document.getElementById('rssBadge').textContent = `RSS: ${h.resources.process_rss_mb.toFixed(1)} MB`;
-    if (h.hardware && h.hardware.total_ram_bytes) {
-      const availMB = Math.round(h.hardware.avail_ram_bytes / (1024 * 1024));
-      const totalMB = Math.round(h.hardware.total_ram_bytes / (1024 * 1024));
-      document.getElementById('ramBadge').textContent = `Host RAM: ${availMB}/${totalMB} MB free`;
-    }
-    if (h.pool) renderPoolSnapshot(h.pool);
+    renderHealthSnapshot(h);
   } catch (e) {
-    console.warn('health check failed', e);
+    if (e.kind !== 'auth_401' && e.kind !== 'auth_403') {
+      console.warn('health check failed:', sanitizeMessage(e.message));
+    }
   }
 }
 
 async function refreshPool() {
+  if (authState !== AuthState.AUTHENTICATED) return;
   try {
     const p = await api('/api/v1/pool');
     renderPoolSnapshot(p);
   } catch (e) {
-    console.warn('pool refresh failed', e);
+    if (e.kind !== 'auth_401' && e.kind !== 'auth_403') {
+      console.warn('pool refresh failed:', sanitizeMessage(e.message));
+    }
   }
 }
 
@@ -81,13 +528,19 @@ function renderPoolSnapshot(p) {
   }
   if (slotsEl) {
     const slots = p.slots || [];
-    slotsEl.innerHTML = slots.map(s => `
-      <div class="kv-box">
-        <div class="kv-label">${escapeHtml(s.worker_id)} &bull; ${s.busy ? 'BUSY' : 'IDLE'}</div>
-        <div class="kv-val">${s.busy ? `<strong>${escapeHtml(s.assigned_role || '-')}</strong> (${escapeHtml(s.child_task_id || '-')})` : 'Available slot'}</div>
-        <div class="muted">${s.busy ? `${escapeHtml(s.provider_id || '')} att #${s.attempt_number || 0}` : escapeHtml(s.node_id || '')}</div>
-      </div>
-    `).join('');
+    if (reqCap === 0 && effCap === 0) {
+      slotsEl.innerHTML = '<div class="kv-box"><div class="kv-label">Local Worker Pool</div><div class="kv-val">Remote-only control plane (0 local worker slots)</div><div class="muted">Tasks dispatch to enrolled remote compute nodes.</div></div>';
+    } else if (slots.length) {
+      slotsEl.innerHTML = slots.map(s => `
+        <div class="kv-box">
+          <div class="kv-label">${escapeHtml(s.worker_id)} &bull; ${s.busy ? 'BUSY' : 'IDLE'}</div>
+          <div class="kv-val">${s.busy ? `<strong>${escapeHtml(s.assigned_role || '-')}</strong> (${escapeHtml(s.child_task_id || '-')})` : 'Available slot'}</div>
+          <div class="muted">${s.busy ? `${escapeHtml(s.provider_id || '')} att #${s.attempt_number || 0}` : escapeHtml(s.node_id || '')}</div>
+        </div>
+      `).join('');
+    } else {
+      slotsEl.innerHTML = '<div class="muted">No local worker slots active.</div>';
+    }
   }
   if (decEl) {
     const decs = (p.recent_decisions || []).slice(-10).reverse();
@@ -98,30 +551,66 @@ function renderPoolSnapshot(p) {
 }
 
 async function refreshProjects() {
-  const projects = await api('/api/v1/projects');
-  const filterSel = document.getElementById('projectFilter');
-  const modalSel = document.getElementById('taskProjectSelect');
-  const prevFilter = filterSel.value;
+  if (authState !== AuthState.AUTHENTICATED) return;
+  try {
+    const projects = await api('/api/v1/projects');
+    const filterSel = document.getElementById('projectFilter');
+    const modalSel = document.getElementById('taskProjectSelect');
+    const prevFilter = filterSel.value;
 
-  filterSel.innerHTML = '<option value="">All Projects</option>';
-  modalSel.innerHTML = '';
-  for (const p of projects) {
-    const opt1 = new Option(`${p.name} (${p.repo_path})`, p.id);
-    const opt2 = new Option(`${p.name}`, p.id);
-    filterSel.add(opt1);
-    modalSel.add(opt2);
+    filterSel.innerHTML = '<option value="">All Projects</option>';
+    modalSel.innerHTML = '';
+    if (!projects.length) {
+      const placeholder = new Option('No projects registered yet', '');
+      placeholder.disabled = true;
+      placeholder.selected = true;
+      modalSel.add(placeholder);
+    } else {
+      for (const p of projects) {
+        filterSel.add(new Option(`${p.name} (${p.repo_path})`, p.id));
+        modalSel.add(new Option(`${p.name}`, p.id));
+      }
+    }
+    filterSel.value = prevFilter;
+  } catch (e) {
+    if (e.kind !== 'auth_401' && e.kind !== 'auth_403') {
+      console.warn('projects refresh failed:', sanitizeMessage(e.message));
+    }
   }
-  filterSel.value = prevFilter;
 }
 
 async function refreshNodes() {
+  if (authState !== AuthState.AUTHENTICATED) return;
   let snap = null;
   try {
     snap = await api('/api/v1/cluster');
-  } catch {
-    const legacy = await api('/api/v1/nodes');
-    snap = { nodes: legacy, online_nodes: legacy.filter(x => x.status === 'online').length, global_active_workers: 0, global_max_workers: 4, active_assignments: [] };
+  } catch (err) {
+    // Only fall back to legacy /api/v1/nodes when /api/v1/cluster does not exist (404).
+    // Never trigger a secondary call on 401/403/5xx/network failure.
+    if (err && err.status === 404) {
+      try {
+        const legacy = await api('/api/v1/nodes');
+        snap = {
+          nodes: legacy,
+          online_nodes: legacy.filter(x => x.status === 'online').length,
+          global_active_workers: 0,
+          global_max_workers: 4,
+          active_assignments: [],
+        };
+      } catch (e2) {
+        if (e2.kind !== 'auth_401' && e2.kind !== 'auth_403') {
+          console.warn('nodes fallback failed:', sanitizeMessage(e2.message));
+        }
+        return;
+      }
+    } else {
+      if (err && err.kind !== 'auth_401' && err.kind !== 'auth_403') {
+        console.warn('cluster refresh failed:', sanitizeMessage(err.message));
+      }
+      return;
+    }
   }
+
   const nodes = snap.nodes || [];
   const badge = document.getElementById('clusterSummaryBadge');
   if (badge) {
@@ -170,47 +659,57 @@ async function refreshNodes() {
 }
 
 async function nodeAction(nodeId, action) {
-  let reason = `${action} via dashboard`;
-  if (['quarantine', 'revoke'].includes(action)) {
-    reason = prompt(`Reason to ${action} node ${nodeId}:`) || reason;
+  const reason = `${action} via dashboard`;
+  try {
+    await api(`/api/v1/cluster/nodes/${encodeURIComponent(nodeId)}/${action}`, {
+      method: 'POST',
+      body: JSON.stringify({ actor: 'mobile_operator', reason }),
+    });
+    await refreshNodes();
+  } catch (e) {
+    if (e.kind !== 'auth_401' && e.kind !== 'auth_403') {
+      setDashboardBanner(`Node ${action} failed: ${sanitizeMessage(e.message)}`, 'error');
+    }
   }
-  await api(`/api/v1/cluster/nodes/${encodeURIComponent(nodeId)}/${action}`, {
-    method: 'POST',
-    body: JSON.stringify({ actor: 'mobile_operator', reason }),
-  });
-  await refreshNodes();
 }
 
 async function refreshTasks() {
-  const projId = document.getElementById('projectFilter').value;
-  const stateFilter = document.getElementById('stateFilter').value;
-  const tasks = await api(`/api/v1/tasks?project_id=${encodeURIComponent(projId)}`);
+  if (authState !== AuthState.AUTHENTICATED) return;
+  try {
+    const projId = document.getElementById('projectFilter').value;
+    const stateFilter = document.getElementById('stateFilter').value;
+    const tasks = await api(`/api/v1/tasks?project_id=${encodeURIComponent(projId)}`);
 
-  const filtered = tasks.filter(t => {
-    if (!stateFilter) return true;
-    if (stateFilter === 'ACTIVE') return !['COMPLETED','FAILED','ESCALATED','CANCELLED','AWAITING_APPROVAL'].includes(t.state);
-    if (stateFilter === 'FAILED_ESC') return ['FAILED','ESCALATED','CANCELLED'].includes(t.state);
-    return t.state === stateFilter;
-  });
+    const filtered = tasks.filter(t => {
+      if (!stateFilter) return true;
+      if (stateFilter === 'ACTIVE') return !['COMPLETED', 'FAILED', 'ESCALATED', 'CANCELLED', 'AWAITING_APPROVAL'].includes(t.state);
+      if (stateFilter === 'FAILED_ESC') return ['FAILED', 'ESCALATED', 'CANCELLED'].includes(t.state);
+      return t.state === stateFilter;
+    });
 
-  document.getElementById('taskCount').textContent = String(filtered.length);
-  const listEl = document.getElementById('taskList');
-  if (!filtered.length) {
-    listEl.innerHTML = '<div class="empty-state">No tasks match filter.</div>';
-  } else {
-    listEl.innerHTML = filtered.map(t => `
-      <div class="task-item ${t.id === selectedTaskId ? 'active' : ''}" onclick="selectTask('${escapeHtml(t.id)}')">
-        <div class="task-item-top">
-          <span class="task-title">${escapeHtml(t.title)}</span>
-          <span class="state-badge state-${escapeHtml(t.state)}">${escapeHtml(t.state)}</span>
+    document.getElementById('taskCount').textContent = String(filtered.length);
+    const listEl = document.getElementById('taskList');
+    if (!filtered.length) {
+      listEl.innerHTML = '<div class="empty-state">No tasks match filter.</div>';
+    } else {
+      listEl.innerHTML = filtered.map(t => `
+        <div class="task-item ${t.id === selectedTaskId ? 'active' : ''}" onclick="selectTask('${escapeHtml(t.id)}')">
+          <div class="task-item-top">
+            <span class="task-title">${escapeHtml(t.title)}</span>
+            <span class="state-badge state-${escapeHtml(t.state)}">${escapeHtml(t.state)}</span>
+          </div>
+          <div class="muted">${escapeHtml(t.id)} &bull; ${escapeHtml(t.complexity)} &bull; ${escapeHtml(t.provider_id)}</div>
         </div>
-        <div class="muted">${escapeHtml(t.id)} &bull; ${escapeHtml(t.complexity)} &bull; ${escapeHtml(t.provider_id)}</div>
-      </div>
-    `).join('');
-  }
+      `).join('');
+    }
 
-  if (selectedTaskId) {
-    await loadTaskDetails(selectedTaskId);
+    if (selectedTaskId) {
+      await loadTaskDetails(selectedTaskId);
+    }
+  } catch (e) {
+    if (e.kind !== 'auth_401' && e.kind !== 'auth_403') {
+      console.warn('tasks refresh failed:', sanitizeMessage(e.message));
+    }
   }
 }
 
@@ -220,6 +719,7 @@ async function selectTask(taskId) {
 }
 
 async function loadTaskDetails(taskId) {
+  if (authState !== AuthState.AUTHENTICATED) return;
   try {
     const [detail, diffRes, evidence, hyps, ledgers, debateRes, childrenRes, intRes] = await Promise.all([
       api(`/api/v1/tasks/${encodeURIComponent(taskId)}`),
@@ -227,9 +727,9 @@ async function loadTaskDetails(taskId) {
       api(`/api/v1/tasks/${encodeURIComponent(taskId)}/evidence`),
       api(`/api/v1/tasks/${encodeURIComponent(taskId)}/hypotheses`),
       api(`/api/v1/tasks/${encodeURIComponent(taskId)}/ledgers`),
-      api(`/api/v1/tasks/${encodeURIComponent(taskId)}/debate`).catch(() => null),
-      api(`/api/v1/tasks/${encodeURIComponent(taskId)}/children`).catch(() => null),
-      api(`/api/v1/tasks/${encodeURIComponent(taskId)}/integration`).catch(() => null),
+      api(`/api/v1/tasks/${encodeURIComponent(taskId)}/debate`).catch(e => { if (e.kind === 'auth_401' || e.kind === 'auth_403') throw e; return null; }),
+      api(`/api/v1/tasks/${encodeURIComponent(taskId)}/children`).catch(e => { if (e.kind === 'auth_401' || e.kind === 'auth_403') throw e; return null; }),
+      api(`/api/v1/tasks/${encodeURIComponent(taskId)}/integration`).catch(e => { if (e.kind === 'auth_401' || e.kind === 'auth_403') throw e; return null; }),
     ]);
     const t = detail.task;
     document.getElementById('inspectorEmpty').classList.add('hidden');
@@ -243,15 +743,15 @@ async function loadTaskDetails(taskId) {
 
     const actions = [];
     if (t.state === 'AWAITING_APPROVAL') {
-      actions.push(`<button class="btn btn-ok" onclick="taskAction('${t.id}','approve')">Approve</button>`);
-      actions.push(`<button class="btn btn-warn" onclick="taskAction('${t.id}','rework')">Request Rework</button>`);
-      actions.push(`<button class="btn btn-danger" onclick="taskAction('${t.id}','reject')">Reject</button>`);
+      actions.push(`<button class="btn btn-ok" onclick="taskAction('${escapeHtml(t.id)}','approve')">Approve</button>`);
+      actions.push(`<button class="btn btn-warn" onclick="taskAction('${escapeHtml(t.id)}','rework')">Request Rework</button>`);
+      actions.push(`<button class="btn btn-danger" onclick="taskAction('${escapeHtml(t.id)}','reject')">Reject</button>`);
     } else if (t.state === 'PAUSED') {
-      actions.push(`<button class="btn btn-primary" onclick="taskAction('${t.id}','resume')">Resume</button>`);
-      actions.push(`<button class="btn btn-danger" onclick="taskAction('${t.id}','cancel')">Cancel</button>`);
-    } else if (!['COMPLETED','FAILED','ESCALATED','CANCELLED'].includes(t.state)) {
-      actions.push(`<button class="btn btn-secondary" onclick="taskAction('${t.id}','pause')">Pause</button>`);
-      actions.push(`<button class="btn btn-danger" onclick="taskAction('${t.id}','cancel')">Cancel</button>`);
+      actions.push(`<button class="btn btn-primary" onclick="taskAction('${escapeHtml(t.id)}','resume')">Resume</button>`);
+      actions.push(`<button class="btn btn-danger" onclick="taskAction('${escapeHtml(t.id)}','cancel')">Cancel</button>`);
+    } else if (!['COMPLETED', 'FAILED', 'ESCALATED', 'CANCELLED'].includes(t.state)) {
+      actions.push(`<button class="btn btn-secondary" onclick="taskAction('${escapeHtml(t.id)}','pause')">Pause</button>`);
+      actions.push(`<button class="btn btn-danger" onclick="taskAction('${escapeHtml(t.id)}','cancel')">Cancel</button>`);
     }
     document.getElementById('inspActions').innerHTML = actions.join('');
 
@@ -329,7 +829,7 @@ async function loadTaskDetails(taskId) {
           <div class="kv-box"><div class="kv-label">Child DAG</div><div class="kv-val">${p3Tel.completed_children}/${p3Tel.total_children} done (fail=${p3Tel.failed_children}, blk=${p3Tel.blocked_children})</div></div>
           <div class="kv-box"><div class="kv-label">Concurrency</div><div class="kv-val">Peak ${p3Tel.peak_concurrent_workers} / Eff ${p3Tel.effective_concurrency} (Req ${p3Tel.requested_concurrency})</div></div>
           <div class="kv-box"><div class="kv-label">Timing (ms)</div><div class="kv-val">Wait=${p3Tel.queue_wait_total_ms} &bull; Exec=${p3Tel.execution_total_ms} &bull; Int=${p3Tel.integration_total_ms} &bull; Ver=${p3Tel.verification_total_ms}</div></div>
-          <div class="kv-box"><div class="kv-label">RSS / Sandbox</div><div class="kv-val">${escapeHtml(p3Tel.sandbox_backend || '-')} &bull; Tree ${( (p3Tel.sampled_peak_tree_rss_bytes || 0)/(1024*1024)).toFixed(1)} MiB</div></div>
+          <div class="kv-box"><div class="kv-label">RSS / Sandbox</div><div class="kv-val">${escapeHtml(p3Tel.sandbox_backend || '-')} &bull; Tree ${((p3Tel.sampled_peak_tree_rss_bytes || 0) / (1024 * 1024)).toFixed(1)} MiB</div></div>
         </div>`;
     }
     if (childList.length) {
@@ -371,7 +871,9 @@ async function loadTaskDetails(taskId) {
         `).join('')
       : '<div class="empty-state">No verification evidence recorded yet.</div>';
   } catch (e) {
-    console.warn('loadTaskDetails failed', e);
+    if (e.kind !== 'auth_401' && e.kind !== 'auth_403') {
+      console.warn('loadTaskDetails failed:', sanitizeMessage(e.message));
+    }
   }
 }
 
@@ -388,69 +890,250 @@ function renderDiff(diff) {
 }
 
 async function taskAction(taskId, action) {
-  let reason = '';
-  if (['rework', 'reject', 'cancel'].includes(action)) {
-    reason = prompt(`Reason for ${action}:`) || `${action} via dashboard`;
-  } else {
-    reason = `${action} via dashboard`;
+  const reason = `${action} via dashboard`;
+  try {
+    await api(`/api/v1/tasks/${encodeURIComponent(taskId)}/${action}`, {
+      method: 'POST',
+      body: JSON.stringify({ actor: 'mobile_operator', reason }),
+    });
+    await Promise.all([refreshTasks(), refreshHealth()]);
+  } catch (e) {
+    if (e.kind !== 'auth_401' && e.kind !== 'auth_403') {
+      setDashboardBanner(`Task ${action} failed: ${sanitizeMessage(e.message)}`, 'error');
+    }
   }
-  await api(`/api/v1/tasks/${encodeURIComponent(taskId)}/${action}`, {
-    method: 'POST',
-    body: JSON.stringify({ actor: 'mobile_operator', reason }),
-  });
-  await Promise.all([refreshTasks(), refreshHealth()]);
 }
 
-function connectSSE() {
-  if (eventSource) eventSource.close();
-  const token = localStorage.getItem('haise_token') || '';
-  const url = `/api/v1/events?after=${lastSeq}` + (token ? `&token=${encodeURIComponent(token)}` : '');
-  const badge = document.getElementById('sseBadge');
-  eventSource = new EventSource(url);
-
-  eventSource.onopen = () => {
-    badge.textContent = 'SSE: Connected';
-    badge.className = 'pill pill-ok';
-  };
-  eventSource.onerror = () => {
-    badge.textContent = 'SSE: Reconnecting';
-    badge.className = 'pill pill-warn';
-  };
-
-  const handleEvent = (e) => {
-    if (e.lastEventId) lastSeq = Math.max(lastSeq, parseInt(e.lastEventId, 10) || 0);
-    try {
-      const ev = JSON.parse(e.data);
-      const feed = document.getElementById('eventFeed');
-      const row = document.createElement('div');
-      row.className = 'event-row';
-      row.textContent = `[#${ev.seq}] ${ev.type} task=${ev.task_id || '-'} actor=${ev.actor} ${ev.payload_json}`;
-      feed.prepend(row);
-      while (feed.children.length > 60) feed.removeChild(feed.lastChild);
-    } catch {}
+function scheduleSSERefresh() {
+  if (authState !== AuthState.AUTHENTICATED) return;
+  if (sseRefreshTimer !== null) return;
+  sseRefreshTimer = setTimeout(() => {
+    sseRefreshTimer = null;
+    if (authState !== AuthState.AUTHENTICATED) return;
     refreshTasks();
     refreshHealth();
     refreshPool();
     refreshNodes();
-  };
-
-  for (const evType of [
-    'project.registered','task.submitted','task.lease_acquired','task.state_changed',
-    'evidence.recorded','hypothesis.committed','hypotheses.revealed',
-    'debate.round_completed','debate.plan_synthesized','supervisor.shadow_evaluated','task.recovered',
-    'p3.graph_materialized','p3.child_admitted','p3.admission_deferred',
-    'p3.child_started','p3.child_state_changed','p3.child_recovered','p3.child_blocked',
-    'p3.integration_queued','p3.child_integrated','p3.integration_conflict',
-    'p4.enrollment_token_created','p4.node_enrolled','p4.node_policy_updated',
-    'p4.node_status_changed','p4.node_offline','p4.node_revoked','p4.node_token_rotated',
-    'p4.assignment_created','p4.assignment_progress','p4.artifact_received',
-    'p4.assignment_completed','p4.assignment_failed','p4.assignment_expired','p4.assignment_recovered'
-  ]) {
-    eventSource.addEventListener(evType, handleEvent);
-  }
-  eventSource.onmessage = handleEvent;
+  }, 250);
 }
 
+function dispatchSSEFrame(frame) {
+  if (!frame.data) return;
+  const parsedId = frame.id ? parseInt(frame.id, 10) : NaN;
+  if (!Number.isNaN(parsedId)) {
+    if (parsedId <= lastSeq) {
+      // Deduplicate already-processed sequence IDs cleanly.
+      return;
+    }
+    lastSeq = parsedId;
+  }
+  try {
+    const ev = JSON.parse(frame.data);
+    if (typeof ev.seq === 'number') {
+      if (Number.isNaN(parsedId) && ev.seq <= lastSeq) {
+        return;
+      }
+      if (ev.seq > lastSeq) lastSeq = ev.seq;
+    }
+    const feed = document.getElementById('eventFeed');
+    if (feed) {
+      const row = document.createElement('div');
+      row.className = 'event-row';
+      row.dataset.eventSeq = String(ev.seq ?? parsedId ?? '');
+      row.textContent = `[#${ev.seq}] ${ev.type} task=${ev.task_id || '-'} actor=${ev.actor} ${ev.payload_json}`;
+      feed.prepend(row);
+      while (feed.children.length > 60) feed.removeChild(feed.lastChild);
+    }
+  } catch {}
+  scheduleSSERefresh();
+}
+
+function scheduleSSEReconnect(gen) {
+  if (gen !== sessionGeneration || authState !== AuthState.AUTHENTICATED) {
+    return;
+  }
+  const delay = Math.min(SSE_MAX_BACKOFF_MS, SSE_BASE_BACKOFF_MS * Math.pow(2, sseAttempt));
+  sseAttempt = Math.min(sseAttempt + 1, 10);
+  setSSEBadge('reconnecting', `SSE: Reconnecting (${Math.round(delay / 1000)}s)`, 'pill-warn');
+  sseReconnectTimer = setTimeout(() => {
+    sseReconnectTimer = null;
+    if (gen === sessionGeneration && authState === AuthState.AUTHENTICATED) {
+      connectSSE(gen);
+    }
+  }, delay);
+}
+
+async function connectSSE(gen = sessionGeneration) {
+  if (gen !== sessionGeneration || authState !== AuthState.AUTHENTICATED || !activeToken) {
+    return;
+  }
+
+  // Always close any previous SSE stream before establishing a replacement without resetting backoff.
+  disconnectSSE('connecting', 'SSE: Connecting', 'pill-warn', false);
+  const connId = ++sseConnectionId;
+  const controller = new AbortController();
+  sseAbortController = controller;
+
+  const headers = {
+    'Authorization': 'Bearer ' + activeToken,
+    'Accept': 'text/event-stream',
+  };
+  if (lastSeq > 0) {
+    headers['Last-Event-ID'] = String(lastSeq);
+  }
+
+  try {
+    // Strictly header-authenticated fetch stream; never put bearer token in URL query string.
+    const res = await fetch('/api/v1/events', {
+      method: 'GET',
+      headers,
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+
+    if (connId !== sseConnectionId || gen !== sessionGeneration) return;
+
+    if (res.status === 401) {
+      handleUnauthorized('sse', 'GET', gen);
+      return;
+    }
+    if (res.status === 403) {
+      handleForbidden('sse', gen);
+      return;
+    }
+    if (!res.ok || !res.body) {
+      setDashboardBanner(`Event stream error (HTTP ${res.status}). Reconnecting with backoff.`, 'warn');
+      scheduleSSEReconnect(gen);
+      return;
+    }
+
+    sseAttempt = 0;
+    setSSEBadge('connected', 'SSE: Connected', 'pill-ok');
+    setDashboardBanner('');
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let frame = { id: '', event: '', dataLines: [] };
+
+    const flushFrame = () => {
+      if (frame.dataLines.length > 0) {
+        dispatchSSEFrame({
+          id: frame.id,
+          event: frame.event || 'message',
+          data: frame.dataLines.join('\n'),
+        });
+      }
+      frame = { id: '', event: '', dataLines: [] };
+    };
+
+    while (connId === sseConnectionId && gen === sessionGeneration && authState === AuthState.AUTHENTICATED) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      let nlIdx;
+      while ((nlIdx = buffer.indexOf('\n')) !== -1) {
+        let line = buffer.slice(0, nlIdx);
+        buffer = buffer.slice(nlIdx + 1);
+        if (line.endsWith('\r')) line = line.slice(0, -1);
+
+        if (line === '') {
+          flushFrame();
+          continue;
+        }
+        if (line.startsWith(':')) {
+          continue; // SSE comment / keepalive
+        }
+        const colon = line.indexOf(':');
+        const field = colon === -1 ? line : line.slice(0, colon);
+        let val = colon === -1 ? '' : line.slice(colon + 1);
+        if (val.startsWith(' ')) val = val.slice(1);
+
+        if (field === 'id') {
+          frame.id = val;
+        } else if (field === 'event') {
+          frame.event = val;
+        } else if (field === 'data') {
+          frame.dataLines.push(val);
+        }
+      }
+    }
+
+    if (connId === sseConnectionId && gen === sessionGeneration && authState === AuthState.AUTHENTICATED) {
+      scheduleSSEReconnect(gen);
+    }
+  } catch (err) {
+    if (err && err.name === 'AbortError') return;
+    if (connId !== sseConnectionId || gen !== sessionGeneration || authState !== AuthState.AUTHENTICATED) return;
+    setDashboardBanner(classifyFetchFailure(err), 'warn');
+    scheduleSSEReconnect(gen);
+  }
+}
+
+async function startDashboardServices(gen) {
+  if (gen !== sessionGeneration || authState !== AuthState.AUTHENTICATED) return;
+  stopPolling();
+
+  await Promise.all([
+    refreshPool(),
+    refreshProjects(),
+    refreshNodes(),
+    refreshTasks(),
+  ]);
+
+  if (gen !== sessionGeneration || authState !== AuthState.AUTHENTICATED) return;
+  connectSSE(gen);
+
+  pollTimer = setInterval(() => {
+    if (gen !== sessionGeneration || authState !== AuthState.AUTHENTICATED) {
+      stopPolling();
+      return;
+    }
+    refreshHealth();
+    refreshPool();
+    refreshNodes();
+  }, POLL_INTERVAL_MS);
+}
+
+// Expose read-only state diagnostics (never exposing token bytes) for verification & debugging.
+window.__haiseAuthState = () => ({
+  state: authState,
+  sseStatus,
+  lastSeq,
+  authenticated: authState === AuthState.AUTHENTICATED,
+});
+
+// Wire authentication UI controls
+document.getElementById('authForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const input = document.getElementById('authTokenInput');
+  await authenticate(input ? input.value : '');
+});
+
+document.getElementById('btnAuthClear').addEventListener('click', () => {
+  const input = document.getElementById('authTokenInput');
+  if (input) {
+    input.value = '';
+    input.focus();
+  }
+  if (authState === AuthState.AUTH_ERROR || authState === AuthState.CONNECTION_ERROR) {
+    transitionAuthState(AuthState.UNAUTHENTICATED, '', 'info');
+  }
+});
+
+document.getElementById('btnLogout').addEventListener('click', () => {
+  logout();
+});
+
+document.getElementById('btnRetryConnection').addEventListener('click', async () => {
+  if (authState !== AuthState.AUTHENTICATED) return;
+  setDashboardBanner('');
+  await Promise.all([refreshHealth(), refreshPool(), refreshProjects(), refreshNodes(), refreshTasks()]);
+  connectSSE(sessionGeneration);
+});
+
+// Wire dashboard tabs, modals, and filters
 document.querySelectorAll('.tab').forEach(btn => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
@@ -472,19 +1155,25 @@ document.getElementById('stateFilter').onchange = refreshTasks;
 document.getElementById('projectForm').onsubmit = async (e) => {
   e.preventDefault();
   const fd = new FormData(e.target);
-  await api('/api/v1/projects', {
-    method: 'POST',
-    body: JSON.stringify({
-      name: fd.get('name'),
-      repo_path: fd.get('repo_path'),
-      default_branch: fd.get('default_branch'),
-      verify_command: fd.get('verify_command'),
-      require_approval: fd.get('require_approval') === 'on',
-    }),
-  });
-  document.getElementById('projectModal').classList.add('hidden');
-  e.target.reset();
-  await refreshProjects();
+  try {
+    await api('/api/v1/projects', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: fd.get('name'),
+        repo_path: fd.get('repo_path'),
+        default_branch: fd.get('default_branch'),
+        verify_command: fd.get('verify_command'),
+        require_approval: fd.get('require_approval') === 'on',
+      }),
+    });
+    document.getElementById('projectModal').classList.add('hidden');
+    e.target.reset();
+    await refreshProjects();
+  } catch (err) {
+    if (err.kind !== 'auth_401' && err.kind !== 'auth_403') {
+      setDashboardBanner(`Register project failed: ${sanitizeMessage(err.message)}`, 'error');
+    }
+  }
 };
 
 document.getElementById('taskForm').onsubmit = async (e) => {
@@ -501,18 +1190,30 @@ document.getElementById('taskForm').onsubmit = async (e) => {
   };
   if (fd.get('sublead_a_provider_id')) payload.sublead_a_provider_id = fd.get('sublead_a_provider_id');
   if (fd.get('sublead_b_provider_id')) payload.sublead_b_provider_id = fd.get('sublead_b_provider_id');
-  const created = await api('/api/v1/tasks', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
-  document.getElementById('taskModal').classList.add('hidden');
-  e.target.reset();
-  selectedTaskId = created.id;
-  await refreshTasks();
+  try {
+    const created = await api('/api/v1/tasks', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    document.getElementById('taskModal').classList.add('hidden');
+    e.target.reset();
+    selectedTaskId = created.id;
+    await refreshTasks();
+  } catch (err) {
+    if (err.kind !== 'auth_401' && err.kind !== 'auth_403') {
+      setDashboardBanner(`Submit task failed: ${sanitizeMessage(err.message)}`, 'error');
+    }
+  }
 };
 
+// Bootstrap: scrub legacy localStorage token; never fire dashboard requests or SSE before auth succeeds.
 (async () => {
-  await Promise.all([refreshHealth(), refreshPool(), refreshProjects(), refreshNodes(), refreshTasks()]);
-  connectSSE();
-  setInterval(() => { refreshHealth(); refreshPool(); refreshNodes(); }, 10000);
+  scrubLegacyStorage();
+  const saved = readSessionToken();
+  if (saved) {
+    await authenticate(saved, { fromReload: true });
+  } else {
+    transitionAuthState(AuthState.UNAUTHENTICATED, '', 'info');
+    setSSEBadge('paused', 'SSE: Paused', 'pill-neutral');
+  }
 })();

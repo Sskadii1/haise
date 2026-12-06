@@ -87,14 +87,19 @@ func apiDoTLS(method, apiURL, token, pathStr, caCert, cliCert, cliKey, tlsHost s
 
 func cmdPKI(args []string) error {
 	if len(args) < 1 || args[0] != "generate" {
-		return errors.New("usage: haise pki generate --dir DIR [--hosts h1,h2] [--clients c1,c2]")
+		return errors.New("usage: haise pki generate --dir DIR [--hosts h1,h2] [--clients c1,c2] [--valid-days 1] [--force]")
 	}
 	fs := flag.NewFlagSet("pki generate", flag.ContinueOnError)
 	dir := fs.String("dir", filepath.Join(defaultDataDir(), "pki"), "PKI output directory")
 	hosts := fs.String("hosts", "127.0.0.1,localhost", "comma-separated SAN IPs/DNS names for server cert")
 	clients := fs.String("clients", "", "comma-separated client certificate common names for optional mTLS")
+	validDays := fs.Int("valid-days", 1, "certificate validity in days (1..365)")
+	force := fs.Bool("force", false, "explicitly overwrite existing PKI keys and certificates")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
+	}
+	if *validDays < 1 || *validDays > 365 {
+		return fmt.Errorf("--valid-days must be between 1 and 365, got %d", *validDays)
 	}
 	var hostList, cliList []string
 	for _, h := range strings.Split(*hosts, ",") {
@@ -107,7 +112,13 @@ func cmdPKI(args []string) error {
 			cliList = append(cliList, t)
 		}
 	}
-	paths, err := transport.GenerateTestPKI(*dir, hostList, cliList)
+	paths, err := transport.GeneratePKI(transport.PKIOptions{
+		Dir:         *dir,
+		Hosts:       hostList,
+		ClientNames: cliList,
+		ValidFor:    time.Duration(*validDays) * 24 * time.Hour,
+		Force:       *force,
+	})
 	if err != nil {
 		return err
 	}

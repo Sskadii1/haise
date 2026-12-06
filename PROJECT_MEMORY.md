@@ -1,9 +1,21 @@
 # HAISE V9 Project Memory & Milestone Log
 
 ## Current Status Summary
-- **Active Branch:** `feat/haise-p4-distributed-cluster` (stacked on `feat/haise-p3-elastic-workers` @ `e051c9c403771f9a585d51464c0b701c9ad03afc`; Draft PRs #1–#4 + Stacked Draft PR #5 [`https://github.com/Sskadii1/haise/pull/5`] open and unmerged; `main` untouched at `c7e84a2270080e8663cc4269876d90dc160f27ab`)
-- **Completed Phases:** **P0** (Upstream & Environment Audit), **P1** (MVP + Hardening), **P2** (`P2_CONDITIONAL_PASS`), **P2.5** (`P25_CONDITIONAL_PASS`), **P3** (`P3_CONDITIONAL_PASS`), **P4A** (**`P4A_CONDITIONAL_PASS`**: `P4A_PROTOCOL_VALIDATED` + `P4A_MULTI_PROCESS_VALIDATED` on `devbox` loopback TLS 1.3; `aggregate_limits_enforced=false` on undelegated `devbox`; `docker` `SANDBOX_BLOCKER`; external CLIs `CONFIG_BLOCKER`), **P4B Prep** (`P4B_DEPLOYMENT_PACKAGE_CONDITIONAL` — operator scripts, docs & reproducible build ready; binary draft release upload to `uploads.github.com` returned HTTP `401`)
-- **Pending Validation:** **`P4B_PHYSICAL_VALIDATION_PENDING`** (physical multi-machine ThinkBook/Legion 5/Desktop over Tailscale) + **`P4C_LIVE_PROVIDER_VALIDATION_PENDING`** (live `codex`/`agy`/`copilot` CLIs), followed by **P5** (Colab CLI)
+- **Active Branch:** `fix/haise-p4b1-browser-auth-tls` (branched from `feat/haise-p4-distributed-cluster` @ `7a5fd8f48c5cb8a751e7afcec18c12e185deef27`; Draft PRs #1–#5 + P4B.1 Draft PR open and unmerged; `main` untouched at `c7e84a2270080e8663cc4269876d90dc160f27ab`)
+- **Completed Phases:** **P0**, **P1**, **P2** (`P2_CONDITIONAL_PASS`), **P2.5** (`P25_CONDITIONAL_PASS`), **P3** (`P3_CONDITIONAL_PASS`), **P4A** (`P4A_CONDITIONAL_PASS`), **P4B Prep** (`P4B_DEPLOYMENT_PACKAGE_CONDITIONAL`), **P4B.1 Hotfix** (**`P4B1_HOTFIX_CANDIDATE_PHYSICAL_VALIDATION_PENDING`**)
+- **Pending Validation:** **`P4B1_HOTFIX_CANDIDATE_PHYSICAL_VALIDATION_PENDING`** & **`P4B_PHYSICAL_VALIDATION_PENDING`** (Windows 11 + WSL2 Legion 5 Chrome auth & multi-host Tailscale verification) + **`P4C_LIVE_PROVIDER_VALIDATION_PENDING`**, followed by **P5**
+
+---
+
+## Milestone Record — Phase P4B.1 Browser Authentication & TLS Reliability Hotfix (`2026-12-06`)
+
+- **Root Cause Reproduced & Fixed:** Pre-fix `internal/ui/static/app.js` fired 5 concurrent unauthenticated requests in `Promise.all` on boot and recursively called `prompt()` on `401` (reproduced in headless Chrome: 5 consecutive blocking prompts even with the valid 64-char token, plus `?token=` URL exposure in `EventSource` and `localStorage` persistence).
+- **Patch Summary:**
+  - Replaced recursive `prompt()` auth with a centralized 6-state lifecycle (`UNAUTHENTICATED`, `AUTHENTICATING`, `AUTHENTICATED`, `SESSION_EXPIRED`, `AUTH_ERROR`, `CONNECTION_ERROR`), dedicated masked login form, single-flight `/api/v1/health` validation, explicit Logout, tab-scoped `sessionStorage` (scrubbing legacy `localStorage.haise_token`), and zero auto-replay of unsafe HTTP mutations (`internal/ui/static/{index.html,styles.css,app.js}`).
+  - Replaced `EventSource` query-string auth with `AbortController`-managed header-authenticated `fetch('/api/v1/events')` streaming (`Authorization: Bearer` + `Last-Event-ID`, bounded exponential backoff `1s..30s`, sequence deduplication, immediate `401` halt); removed `?token=` acceptance from `Server.withAuth` and added `Cache-Control: no-store` (`internal/api/server.go`).
+  - Hardened `internal/transport/tls.go` & `cmd/haise/p4_cli.go` with RFC 5280 `SKI`/`AKI`, `MaxPathLenZero`, SAN deduplication, `--valid-days`, and fail-closed `ErrPKIAlreadyExists` unless `--force` is specified.
+  - Added 14-test real Chrome Playwright suite (`scripts/test_browser_auth.py`), Windows PowerShell 5.1 one-command Legion launcher (`scripts/p4b_legion_launcher.ps1`), and technical analysis (`docs/P4B1_BROWSER_AUTH_TLS_ANALYSIS.md`).
+- **Reproducible `linux/amd64` Binary (`go1.26.0`):** `13,697,150` bytes, SHA-256 `b947cfac42f01e46d90e6f03cffe5da6d94c94478282b24c92df2cd061031f1b`.
 
 ---
 

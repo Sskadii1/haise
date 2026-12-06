@@ -550,3 +550,40 @@ func TestAPIP3PoolAndChildGraphEndpoints(t *testing.T) {
 		}
 	}
 }
+
+func TestSSERejectsQueryStringTokenAndRequiresHeaderAuth(t *testing.T) {
+	const token = "sse-header-only-secret"
+	srv, _, _ := setupAPIServer(t, token)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// Query-string bearer token MUST be rejected with 401 so long-lived secrets never leak in URLs/logs.
+	resp, err := http.Get(ts.URL + "/api/v1/events?token=" + token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when token supplied only via query string, got %d", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("expected Cache-Control: no-store on error response, got %q", got)
+	}
+
+	// Authorization: Bearer header MUST succeed with text/event-stream.
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", ts.URL+"/api/v1/events", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	sseResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = sseResp.Body.Close()
+	if sseResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 with Authorization header on /api/v1/events, got %d", sseResp.StatusCode)
+	}
+	if ct := sseResp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("expected text/event-stream content-type, got %q", ct)
+	}
+}

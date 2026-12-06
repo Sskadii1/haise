@@ -110,10 +110,9 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 		authHdr := r.Header.Get("Authorization")
 		if strings.HasPrefix(authHdr, "Bearer ") {
 			got = strings.TrimSpace(strings.TrimPrefix(authHdr, "Bearer "))
-		} else if r.URL.Path == "/api/v1/events" {
-			got = strings.TrimSpace(r.URL.Query().Get("token"))
 		}
 		if subtle.ConstantTimeCompare([]byte(got), []byte(s.authToken)) != 1 {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="haise"`)
 			writeErr(w, http.StatusUnauthorized, "unauthorized: valid bearer token required")
 			return
 		}
@@ -127,6 +126,7 @@ func (s *Server) redact(in string) string {
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
