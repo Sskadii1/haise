@@ -1,9 +1,23 @@
 # HAISE V9 Project Memory & Milestone Log
 
 ## Current Status Summary
-- **Active Branch:** `feat/haise-p4-distributed-cluster` (Checkpoints 1 `bfea74d0`, 2 `299d0196`, 3 `093b4820`, 4 `26b7a6aa`, stacked on `feat/haise-p3-elastic-workers` @ `e051c9c403771f9a585d51464c0b701c9ad03afc`; Draft PRs #1–#4 + Stacked Draft PR #5 [`https://github.com/Sskadii1/haise/pull/5`] open and unmerged; `main` untouched at `c7e84a2270080e8663cc4269876d90dc160f27ab`)
-- **Completed Phases:** **P0** (Upstream & Environment Audit), **P1** (MVP + Hardening), **P2** (`P2_CONDITIONAL_PASS`), **P2.5** (`P25_CONDITIONAL_PASS`), **P3** (`P3_CONDITIONAL_PASS`), **P4A** (**`P4A_CONDITIONAL_PASS`**: `P4A_PROTOCOL_VALIDATED` + `P4A_MULTI_PROCESS_VALIDATED` on `devbox` loopback TLS 1.3; `aggregate_limits_enforced=false` on undelegated `devbox`; `docker` `SANDBOX_BLOCKER`; external CLIs `CONFIG_BLOCKER`)
-- **Pending Validation:** **`P4B_PHYSICAL_VALIDATION_PENDING`** (physical multi-machine Node B/C/ThinkBook over Tailscale) + **`P4C_LIVE_PROVIDER_VALIDATION_PENDING`** (live `codex`/`agy`/`copilot` CLIs), followed by **P5** (Colab CLI)
+- **Active Branch:** `feat/haise-p4-distributed-cluster` (stacked on `feat/haise-p3-elastic-workers` @ `e051c9c403771f9a585d51464c0b701c9ad03afc`; Draft PRs #1–#4 + Stacked Draft PR #5 [`https://github.com/Sskadii1/haise/pull/5`] open and unmerged; `main` untouched at `c7e84a2270080e8663cc4269876d90dc160f27ab`)
+- **Completed Phases:** **P0** (Upstream & Environment Audit), **P1** (MVP + Hardening), **P2** (`P2_CONDITIONAL_PASS`), **P2.5** (`P25_CONDITIONAL_PASS`), **P3** (`P3_CONDITIONAL_PASS`), **P4A** (**`P4A_CONDITIONAL_PASS`**: `P4A_PROTOCOL_VALIDATED` + `P4A_MULTI_PROCESS_VALIDATED` on `devbox` loopback TLS 1.3; `aggregate_limits_enforced=false` on undelegated `devbox`; `docker` `SANDBOX_BLOCKER`; external CLIs `CONFIG_BLOCKER`), **P4B Prep** (`P4B_DEPLOYMENT_PACKAGE_CONDITIONAL` — operator scripts, docs & reproducible build ready; binary draft release upload to `uploads.github.com` returned HTTP `401`)
+- **Pending Validation:** **`P4B_PHYSICAL_VALIDATION_PENDING`** (physical multi-machine ThinkBook/Legion 5/Desktop over Tailscale) + **`P4C_LIVE_PROVIDER_VALIDATION_PENDING`** (live `codex`/`agy`/`copilot` CLIs), followed by **P5** (Colab CLI)
+
+---
+
+## Milestone Record — Phase P4B Physical Deployment Preparation (`2026-12-06`)
+
+- **Deliverables Added (zero Go runtime code changes):**
+  - Read-only discovery: `scripts/p4b_discover_node.sh` (Linux/WSL2) and `scripts/p4b_discover_node.ps1` (Windows PowerShell, no PowerShell interpreter on `devbox`).
+  - Verification & acceptance harnesses: hardened `scripts/p4b_smoke_check.sh` (`--data-dir`/`--token-file` `0600` temp curl config, TLS 1.3 `401`, `/api/v1/health`, `/api/v1/pool`, `/api/v1/cluster`) and `scripts/p4b_physical_acceptance.sh` (`--mode core|full`, DAG `t1->t2`, clean CP repo pre-approval, bound approval mismatch/exact match, drain/queue/resume, interactive CP restart & worker kill failover).
+  - Operator runbook & updated deployment docs: `docs/P4B_OPERATOR_QUICKSTART.md` (Sections A–E, 11 troubleshooting cases), `docs/P4B_PHYSICAL_DEPLOYMENT.md`, `docs/DEPLOYMENT.md`, `README.md`.
+- **Compilation & Reproducible Artifact Audit (`0e51c1a7c7f3de1fb74f6052f80bd4a97bcef7bc`, `go1.26.0`):**
+  - `linux/amd64` (`CGO_ENABLED=0 -trimpath -buildvcs=false -ldflags="-s -w -buildid="`) reproducible binary SHA-256: `0a0faa30155e906dbf05731144db8d2f36f0ef7f336c948987a5a667a560fd3a` (`13,664,382` bytes).
+  - `linux/arm64`: compiles cleanly. `windows/amd64` and `darwin/arm64`: fail compile on Linux-only `internal/execsec` (`syscall.Kill`, `Setpgid`, `NewLinuxNamespaceBackend`) — Windows hosts must use WSL2 Linux or `client_only` browser.
+  - Draft GitHub prerelease binary upload (`v0.4.0-p4a-rc1`) returned `HTTP 401: Bad credentials` on `uploads.github.com`; failed empty draft deleted, zero tags created, source-build-only workflow documented.
+- **Validation on `devbox` Loopback Only:** `p4b_discover_node.sh` (`bash -n`, text, `--json | jq .`), `p4b_smoke_check.sh` (with RC binary), and `p4b_physical_acceptance.sh --mode core` passed on ephemeral loopback TLS 1.3 CP (`--local-workers 0 --workers 1`) + 1 mock runner. Real cross-host hardware runs remain **`P4B_PHYSICAL_VALIDATION_PENDING`**.
 
 ---
 

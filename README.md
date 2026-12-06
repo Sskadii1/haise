@@ -62,7 +62,8 @@ Open `https://127.0.0.1:8443/` (or `http://127.0.0.1:8372/` in loopback HTTP mod
 - [docs/P4_FAILURE_RECOVERY.md](docs/P4_FAILURE_RECOVERY.md) — CP restart preservation, `SIGKILL` failover, drain/resume fallback
 - [docs/P4_BENCHMARK_RESULTS.md](docs/P4_BENCHMARK_RESULTS.md) — `devbox` loopback multi-process TLS 1.3 benchmark tables & failover latency
 - [docs/P4A_COMPLETION_REPORT.md](docs/P4A_COMPLETION_REPORT.md) — Full Phase P4A verification report & `P4A_CONDITIONAL_PASS` classification
-- [docs/P4B_PHYSICAL_DEPLOYMENT.md](docs/P4B_PHYSICAL_DEPLOYMENT.md) — Physical multi-machine runbook (`P4B_PHYSICAL_VALIDATION_PENDING`)
+- [docs/P4B_OPERATOR_QUICKSTART.md](docs/P4B_OPERATOR_QUICKSTART.md) — Step-by-step physical operator runbook (`P4B_PHYSICAL_VALIDATION_PENDING`, OS matrix, discovery/acceptance scripts, reproducible build, troubleshooting)
+- [docs/P4B_PHYSICAL_DEPLOYMENT.md](docs/P4B_PHYSICAL_DEPLOYMENT.md) — Physical multi-machine runbook overview (`P4B_PHYSICAL_VALIDATION_PENDING`)
 - [docs/P4C_LIVE_PROVIDER_VALIDATION.md](docs/P4C_LIVE_PROVIDER_VALIDATION.md) — Physical live CLI provider runbook (`P4C_LIVE_PROVIDER_VALIDATION_PENDING`)
 - [docs/P3_WORKER_POOL_SPEC.md](docs/P3_WORKER_POOL_SPEC.md) — P3 bounded 1–4 worker pool, dynamic roles, Schema v4, and observability API/UI/CLI
 - [docs/P3_RESOURCE_GOVERNOR.md](docs/P3_RESOURCE_GOVERNOR.md) — Live host + cgroup v2 inspection, headroom, CPU/I/O caps, starvation, and quota fairness
@@ -96,7 +97,7 @@ Open `https://127.0.0.1:8443/` (or `http://127.0.0.1:8372/` in loopback HTTP mod
 
 ## Unresolved Limitations & Blockers (Current Environment)
 
-1. **Physical Cross-Machine Deployment (`P4B_PHYSICAL_VALIDATION_PENDING`):** Multi-process HTTPS runners were verified over `devbox` loopback TLS 1.3 (`127.0.0.1`); real cross-host Tailscale runs across Node B/C/ThinkBook await physical deployment via [P4B_PHYSICAL_DEPLOYMENT.md](docs/P4B_PHYSICAL_DEPLOYMENT.md).
+1. **Physical Cross-Machine Deployment (`P4B_PHYSICAL_VALIDATION_PENDING`):** Multi-process HTTPS runners were verified over `devbox` loopback TLS 1.3 (`127.0.0.1`); real cross-host Tailscale runs across Node B/C/ThinkBook await physical deployment via [P4B_OPERATOR_QUICKSTART.md](docs/P4B_OPERATOR_QUICKSTART.md) (and [P4B_PHYSICAL_DEPLOYMENT.md](docs/P4B_PHYSICAL_DEPLOYMENT.md)), using `scripts/p4b_discover_node.{sh,ps1}`, `scripts/p4b_smoke_check.sh`, and `scripts/p4b_physical_acceptance.sh`.
 2. **External CLIs (`CONFIG_BLOCKER` / `P4C_LIVE_PROVIDER_VALIDATION_PENDING` on `devbox`):** `codex`, `agy`, `copilot`, `colab`, `tailscale`, `llama-cli`, and `n8n` are not installed on `devbox`, so live external CLI runs await Node B/C validation ([P4C_LIVE_PROVIDER_VALIDATION.md](docs/P4C_LIVE_PROVIDER_VALIDATION.md)).
 3. **Delegated Cgroup v2 & Docker Image (`AggregateLimitsEnforced = false`, `SANDBOX_BLOCKER` on `devbox`):** `devbox` runs inside `/sys/fs/cgroup/cmdlauncher.slice` without user delegation (`AggregateLimitsEnforced = false`, `linux-ns` per-process `prlimit` only; `--require-aggregate-limits` fails closed), and `HAISE_SANDBOX_DOCKER_IMAGE` is unset.
 4. **Phases P5–P9 Pending:** Colab CLI integration (P5), `llama.cpp` Supervisor benchmarks (P6), mobile notifications (P7), security/MMO workflows (P8), and controlled ablation benchmarks (P9) remain planned.
